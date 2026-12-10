@@ -43,6 +43,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           if ("${{ github.ref }}" -like "refs/tags/v*") {
             $tag = "${{ github.ref_name }}"
             $version = $tag.TrimStart('v', 'V')
@@ -62,21 +63,21 @@ jobs:
 
           Write-Host "Resolved release version=$version tag=$tag"
 
-          # Stamp package.json, tauri.conf.json, and Cargo.toml cleanly in runner workspace
-          node -e "
-            const fs = require('fs');
-            for (const f of ['package.json', 'desktop/src-tauri/tauri.conf.json']) {
-              const obj = JSON.parse(fs.readFileSync(f, 'utf8'));
-              obj.version = '$version';
-              fs.writeFileSync(f, JSON.stringify(obj, null, 2) + '\n');
-            }
-            let cargo = fs.readFileSync('desktop/src-tauri/Cargo.toml', 'utf8');
-            cargo = cargo.replace(/^version = \"[^\"]+\"/m, 'version = \"$version\"');
-            fs.writeFileSync('desktop/src-tauri/Cargo.toml', cargo);
-          "
+          foreach ($jsonFile in @("package.json", "desktop/src-tauri/tauri.conf.json")) {
+            $jsonPath = (Resolve-Path $jsonFile).Path
+            $obj = [System.IO.File]::ReadAllText($jsonPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $obj.version = $version
+            $jsonText = ($obj | ConvertTo-Json -Depth 10) + "`n"
+            [System.IO.File]::WriteAllText($jsonPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
+          }
 
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $cargoFile = (Resolve-Path "desktop/src-tauri/Cargo.toml").Path
+          $cargoText = [System.IO.File]::ReadAllText($cargoFile, [System.Text.Encoding]::UTF8)
+          $cargoRx = [regex]::new('(?m)^version\s*=\s*"[^"]+"')
+          $cargoUpdated = $cargoRx.Replace($cargoText, ('version = "' + $version + '"'), 1)
+          [System.IO.File]::WriteAllText($cargoFile, $cargoUpdated, [System.Text.UTF8Encoding]::new($false))
+
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`ntag=$tag`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Prepare frontend bundle & run Rust tests
         run: |
@@ -144,6 +145,7 @@ jobs:
           }
 
           $manifestPath = Join-Path $staging "update-manifest.json"
-          $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath $manifestPath -Encoding utf8
+          $manifestJson = ($manifest | ConvertTo-Json -Depth 5) + "`n"
+          [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
           gh release upload "$tag" "$exeOut" "$manifestPath" --clobber
