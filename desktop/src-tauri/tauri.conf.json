@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FreeSend",
+  "version": "1.0.0",
+  "identifier": "app.freesend.desktop",
+  "build": {
+    "beforeDevCommand": "node prepare-dist.mjs",
+    "beforeBuildCommand": "node prepare-dist.mjs",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "FreeSend — Unlimited P2P File Transfer",
+        "width": 1140,
+        "height": 780,
+        "minWidth": 760,
+        "minHeight": 600,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

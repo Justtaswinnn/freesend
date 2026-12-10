@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>FreeSend — Free Unlimited P2P File Transfer (No 1GB Limit)</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="bg-glow"></div>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 3v12m0-12l-4 4m4-4l4 4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4 15v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">FreeSend <span class="badge-free">NO 1GB LIMIT</span></div>
+          <div class="brand-sub">Direct P2P + E2EE Unlimited Relay • SHA-256 Verified • Free Forever</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="serverStatusPill" class="status-pill">
+          <span class="dot"></span>
+          <span id="serverStatusText">Checking relay...</span>
+        </div>
+        <button id="settingsBtn" class="btn btn-ghost btn-sm" type="button">Relay Settings</button>
+      </div>
+    </header>
+
+    <div id="settingsDrawer" class="card settings-drawer hidden">
+      <div class="settings-row">
+        <div>
+          <label for="signalUrlInput" class="field-label">Signaling &amp; Unlimited Relay WebSocket URL</label>
+          <p class="hint">Defaults to this host (<code>/ws</code>). Override to point at any self-hosted FreeSend server.</p>
+        </div>
+        <div class="settings-controls">
+          <input id="signalUrlInput" type="text" class="input" placeholder="wss://your-host/ws" />
+          <input id="deviceNameInput" type="text" class="input input-sm" placeholder="Your device name" />
+          <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="send" role="tab" aria-selected="true">Send Files &amp; Text</button>
+      <button class="tab" data-tab="receive" role="tab" aria-selected="false">Receive</button>
+      <button class="tab" data-tab="paired" role="tab" aria-selected="false">Paired &amp; History</button>
+    </nav>
+
+    <main>
+      <!-- SEND PANEL -->
+      <section id="tab-send" class="panel active">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <h2>1. Choose Files, Folder, or Text</h2>
+              <span class="pill pill-accent">Unlimited Size</span>
+            </div>
+
+            <div id="dropZone" class="drop-zone" tabindex="0">
+              <div class="drop-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M12 16V7m0 0l-3.5 3.5M12 7l3.5 3.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M20 16.5A4.5 4.5 0 0 0 17.5 8h-.7A6 6 0 1 0 5 11.5" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <p class="drop-title">Drag &amp; drop files or folders here</p>
+              <p class="drop-sub">Streamed individually preserving folder structure — zero RAM buildup even for 50GB+ files</p>
+              <div class="drop-buttons">
+                <button id="pickFilesBtn" class="btn btn-primary" type="button">Select Files</button>
+                <button id="pickFolderBtn" class="btn btn-secondary" type="button">Select Folder</button>
+              </div>
+              <input id="fileInput" type="file" multiple hidden />
+              <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
+            </div>
+
+            <div id="selectedFilesWrap" class="file-list-wrap hidden">
+              <div class="file-list-head">
+                <span id="selectedSummary">0 files (0 B)</span>
+                <button id="clearFilesBtn" class="btn btn-ghost btn-xs" type="button">Clear</button>
+              </div>
+              <ul id="selectedFilesList" class="file-list"></ul>
+            </div>
+
+            <div class="field-group">
+              <label for="sendTextInput" class="field-label">Optional Encrypted Text / Note</label>
+              <textarea id="sendTextInput" class="textarea" rows="3" placeholder="Paste a message, link, or secret note to send E2EE..."></textarea>
+            </div>
+
+            <div class="options-stack">
+              <div class="options-row">
+                <label class="checkbox-label">
+                  <input id="multiRecipientCheckbox" type="checkbox" />
+                  <span>Multi-Recipient Broadcast (allow up to 25 people to download)</span>
+                </label>
+                <select id="codeLengthSelect" class="select">
+                  <option value="8" selected>8-char Join Code</option>
+                  <option value="16">16-char High Security</option>
+                </select>
+              </div>
+              <label class="checkbox-label">
+                <input id="forceRelayCheckbox" type="checkbox" />
+                <span>Force Unlimited E2EE Relay (skip WebRTC NAT attempt)</span>
+              </label>
+            </div>
+
+            <div class="action-bar">
+              <button id="startShareBtn" class="btn btn-primary btn-lg" type="button">Generate Join Code &amp; Link</button>
+              <button id="stopShareBtn" class="btn btn-danger btn-lg hidden" type="button">Stop Sharing</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>2. Share Code, Link, or QR</h2>
+              <span id="sendRoomModeBadge" class="pill hidden">1-to-1 Private</span>
+            </div>
+
+            <div id="sendIdleState" class="empty-state">
+              <p>Select files or type a message on the left, then click <strong>Generate Join Code &amp; Link</strong>.</p>
+              <ul class="feature-bullets">
+                <li><strong>No 1GB Limit:</strong> Unlimited size on both WebRTC P2P and E2EE Relay fallback.</li>
+                <li><strong>Resume &amp; SHA-256:</strong> Interrupted transfers resume from the exact byte offset and verify SHA-256.</li>
+                <li><strong>Web ↔ CLI:</strong> Interoperates directly with <code>freesend receive &lt;code&gt;</code>.</li>
+              </ul>
+            </div>
+
+            <div id="sendActiveState" class="hidden">
+              <div class="share-code-box">
+                <div class="share-label">JOIN CODE</div>
+                <div class="share-code-row">
+                  <code id="shareCodeDisplay" class="share-code">----</code>
+                  <button id="copyCodeBtn" class="btn btn-secondary btn-sm" type="button">Copy Code</button>
+                </div>
+                <div class="share-link-row">
+                  <input id="shareLinkInput" type="text" class="input input-mono" readonly />
+                  <button id="copyLinkBtn" class="btn btn-primary btn-sm" type="button">Copy Link</button>
+                </div>
+              </div>
+
+              <div class="qr-wrap">
+                <canvas id="qrCanvas" width="210" height="210"></canvas>
+                <div class="qr-meta">
+                  <div class="meta-line"><span>Status:</span> <strong id="sendPeerStatus">Waiting for recipient...</strong></div>
+                  <div class="meta-line"><span>CLI Command:</span> <code id="cliCmdHint" class="cmd-hint"></code></div>
+                </div>
+              </div>
+
+              <div id="sendPeersListWrap" class="file-list-wrap hidden">
+                <div class="file-list-head"><span>Connected Recipients</span></div>
+                <ul id="sendPeersList" class="file-list"></ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RECEIVE PANEL -->
+      <section id="tab-receive" class="panel hidden">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <h2>1. Enter Join Code or Link</h2>
+              <span id="diskCapabilityBadge" class="pill pill-accent">Checking stream API...</span>
+            </div>
+
+            <div class="field-group">
+              <label for="joinCodeInput" class="field-label">Join Code or Share URL</label>
+              <div class="join-row">
+                <input id="joinCodeInput" type="text" class="input input-code" placeholder="e.g. K7M9-P2X4 or https://.../#code=..." />
+                <button id="joinBtn" class="btn btn-primary" type="button">Connect</button>
+              </div>
+            </div>
+
+            <div class="qr-scan-row">
+              <button id="scanQrBtn" class="btn btn-secondary btn-sm" type="button">Scan QR with Camera</button>
+              <label class="btn btn-ghost btn-sm">
+                Scan QR Image
+                <input id="qrImageInput" type="file" accept="image/*" hidden />
+              </label>
+              <button id="disconnectRecvBtn" class="btn btn-danger btn-sm hidden" type="button">Disconnect</button>
+            </div>
+
+            <div id="qrCameraWrap" class="camera-wrap hidden">
+              <video id="qrVideo" playsinline muted></video>
+              <button id="stopCameraBtn" class="btn btn-ghost btn-xs" type="button">Close Camera</button>
+            </div>
+
+            <div id="recvSecurityBox" class="security-box hidden">
+              <div class="meta-line"><span>Connected Sender:</span> <strong id="recvPeerName">Sender</strong></div>
+              <div class="meta-line"><span>Transport:</span> <span id="recvTransportBadge" class="pill">Connecting...</span></div>
+              <div class="meta-line">
+                <span>E2EE Safety Code:</span>
+                <code id="recvSafetyCode" class="sas-code">----</code>
+                <button id="trustPeerBtn" class="btn btn-ghost btn-xs" type="button">Pair / Trust Device</button>
+              </div>
+            </div>
+
+            <div id="recvTextBox" class="text-drop-box hidden">
+              <div class="file-list-head">
+                <strong>Encrypted Text Received</strong>
+                <button id="copyRecvTextBtn" class="btn btn-secondary btn-xs" type="button">Copy Text</button>
+              </div>
+              <pre id="recvTextContent" class="recv-text"></pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>2. Incoming Files &amp; Disk Stream</h2>
+              <span id="recvStatusPill" class="pill">Idle</span>
+            </div>
+
+            <div id="recvEmptyState" class="empty-state">
+              <p>Enter a sender's join code or open a share link to establish an end-to-end encrypted tunnel.</p>
+              <p class="hint" id="diskStreamHint"></p>
+            </div>
+
+            <div id="recvManifestBox" class="hidden">
+              <div class="file-list-head">
+                <span id="recvManifestSummary">0 files</span>
+              </div>
+              <ul id="recvManifestList" class="file-list"></ul>
+
+              <div id="recvDecisionBar" class="action-bar">
+                <button id="acceptFilesBtn" class="btn btn-primary btn-lg" type="button">Accept &amp; Stream to Disk</button>
+                <button id="resumeFileBtn" class="btn btn-secondary hidden" type="button">Resume Partial File</button>
+                <button id="declineFilesBtn" class="btn btn-danger" type="button">Decline</button>
+              </div>
+
+              <div id="recvProgressBox" class="progress-box hidden">
+                <div class="progress-top">
+                  <span id="recvProgressLabel">Receiving...</span>
+                  <span id="recvProgressPct">0%</span>
+                </div>
+                <div class="progress-track"><div id="recvProgressFill" class="progress-fill"></div></div>
+                <div class="progress-stats">
+                  <span id="recvProgressBytes">0 B / 0 B</span>
+                  <span id="recvProgressSpeed">0 MB/s • ETA --</span>
+                </div>
+                <div class="progress-actions">
+                  <button id="recvPauseBtn" class="btn btn-secondary btn-sm" type="button">Pause</button>
+                  <button id="recvCancelBtn" class="btn btn-danger btn-sm" type="button">Cancel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAIRED & HISTORY PANEL -->
+      <section id="tab-paired" class="panel hidden">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <h2>Trusted Paired Devices</h2>
+              <button id="clearTrustedBtn" class="btn btn-ghost btn-xs" type="button">Clear All</button>
+            </div>
+            <p class="hint">Devices you mark as trusted are stored locally in your browser so you can verify their safety code.</p>
+            <ul id="trustedDevicesList" class="file-list"></ul>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Local Transfer History</h2>
+              <button id="clearHistoryBtn" class="btn btn-ghost btn-xs" type="button">Clear History</button>
+            </div>
+            <p class="hint">Stored strictly on your device (never uploaded anywhere).</p>
+            <ul id="historyList" class="file-list"></ul>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

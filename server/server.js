@@ -1,0 +1,585 @@
+/**
+ * FreeSend — Zero-Dependency HTTP + WebSocket Signaling & Unlimited Blind E2EE Relay Server.
+ *
+ * - Serves the web app (freesend/web) and shared ES modules (freesend/shared)
+ * - Supports 1-to-1 private rooms (default) and optional multi-recipient broadcast rooms
+ * - Routes binary E2EE relay packets via a 9-byte routing header with TCP backpressure
+ * - Protects public hosting via per-IP connection/room caps and idle room TTL (never file size caps)
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const WEB_DIR = path.join(ROOT_DIR, 'web');
+const SHARED_DIR = path.join(ROOT_DIR, 'shared');
+
+const MAX_WS_PAYLOAD = 8 * 1024 * 1024;
+const RELAY_HEADER_SIZE = 9;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+};
+
+function encodeWsFrame(opcode, payloadBuffer) {
+  const len = payloadBuffer.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payloadBuffer]);
+}
+
+function resolveStaticFile(urlPath) {
+  const cleanUrl = urlPath.split('?')[0];
+  if (cleanUrl.startsWith('/shared/')) {
+    const rel = cleanUrl.slice('/shared/'.length);
+    const full = path.resolve(SHARED_DIR, rel);
+    if (!full.startsWith(SHARED_DIR + path.sep)) return null;
+    return full;
+  }
+  const rel = cleanUrl === '/' ? 'index.html' : cleanUrl.replace(/^\/+/, '');
+  const full = path.resolve(WEB_DIR, rel);
+  if (full !== WEB_DIR && !full.startsWith(WEB_DIR + path.sep)) return null;
+  return full;
+}
+
+function getClientIp(req, trustProxy) {
+  if (trustProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      return xff.split(',')[0].trim();
+    }
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+export function createFreeSendServer({
+  port = Number(process.env.PORT || 3000),
+  host = process.env.HOST || '0.0.0.0',
+  maxConnPerIp = Number(process.env.MAX_CONN_PER_IP || 30),
+  maxRoomsPerIp = Number(process.env.MAX_ROOMS_PER_IP || 12),
+  idleRoomTtlMs = Number(process.env.ROOM_IDLE_TTL_MS || 15 * 60 * 1000),
+  trustProxy = process.env.TRUST_PROXY === 'true',
+} = {}) {
+  // roomId -> { peers: Map<peerId, client>, maxPeers: number, creatorIp: string, lastActivity: number }
+  const rooms = new Map();
+  const clients = new Set();
+  const connCountByIp = new Map();
+  const roomCountByIp = new Map();
+  const startedAt = Date.now();
+  let totalRelayedBytes = 0;
+
+  const httpServer = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+
+    if (urlPath === '/health') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          service: 'freesend',
+          maxFileSize: null,
+          unlimited: true,
+          activeRooms: rooms.size,
+          connectedPeers: clients.size,
+          totalRelayedBytes,
+          uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+        })
+      );
+      return;
+    }
+
+    const fullPath = resolveStaticFile(urlPath);
+    if (!fullPath) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+
+    fs.readFile(fullPath, (err, data) => {
+      if (err) {
+        if (err.code === 'ENOENT' && !path.extname(fullPath)) {
+          fs.readFile(path.join(WEB_DIR, 'index.html'), (err2, html) => {
+            if (err2) {
+              res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+              res.end('Not found');
+              return;
+            }
+            res.writeHead(200, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-cache',
+            });
+            res.end(html);
+          });
+          return;
+        }
+        res.writeHead(err.code === 'ENOENT' ? 404 : 500, {
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
+        res.end(err.code === 'ENOENT' ? 'Not found' : 'Internal server error');
+        return;
+      }
+      const ext = path.extname(fullPath).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(data);
+    });
+  });
+
+  function sendWsFrame(client, opcode, buffer) {
+    if (!client || client.closed || client.socket.destroyed) return true;
+    const frame = encodeWsFrame(opcode, buffer);
+    return client.socket.write(frame);
+  }
+
+  function sendJson(client, obj) {
+    return sendWsFrame(client, 0x01, Buffer.from(JSON.stringify(obj), 'utf8'));
+  }
+
+  function destroyRoom(roomId, reason = 'Room expired') {
+    const room = rooms.get(roomId);
+    if (!room) return;
+    rooms.delete(roomId);
+    const prevCount = roomCountByIp.get(room.creatorIp) || 0;
+    if (prevCount <= 1) roomCountByIp.delete(room.creatorIp);
+    else roomCountByIp.set(room.creatorIp, prevCount - 1);
+
+    for (const peer of room.peers.values()) {
+      peer.roomId = null;
+      sendJson(peer, { type: 'room-closed', reason });
+      closeClient(peer);
+    }
+  }
+
+  function leaveRoom(client) {
+    const { roomId, peerId } = client;
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    client.roomId = null;
+    if (!room) return;
+    room.peers.delete(peerId);
+    if (room.peers.size === 0) {
+      rooms.delete(roomId);
+      const prevCount = roomCountByIp.get(room.creatorIp) || 0;
+      if (prevCount <= 1) roomCountByIp.delete(room.creatorIp);
+      else roomCountByIp.set(room.creatorIp, prevCount - 1);
+    } else {
+      room.lastActivity = Date.now();
+      for (const peer of room.peers.values()) {
+        sendJson(peer, { type: 'peer-left', peerId });
+      }
+    }
+  }
+
+  function forwardBinaryRelay(client, packet) {
+    if (!client.roomId || packet.length <= RELAY_HEADER_SIZE) return;
+    const room = rooms.get(client.roomId);
+    if (!room) return;
+    room.lastActivity = Date.now();
+
+    const mode = packet[0];
+    const targetPeerId = mode === 0x01 ? packet.subarray(1, 9).toString('hex') : null;
+
+    // Stamp sender's 8-byte peerId into bytes 1..8 so receiver knows which peer sent this frame
+    const outPacket = Buffer.from(packet);
+    client.peerIdBytes.copy(outPacket, 1);
+
+    const deliver = (peer) => {
+      totalRelayedBytes += outPacket.length;
+      const ok = sendWsFrame(peer, 0x02, outPacket);
+      if (!ok && !client.socket.destroyed) {
+        client.pausedForDrain = true;
+        client.socket.pause();
+        peer.waitingSenders.add(client);
+      }
+    };
+
+    if (mode === 0x01 && targetPeerId) {
+      const target = room.peers.get(targetPeerId);
+      if (target && target !== client) {
+        deliver(target);
+      }
+      return;
+    }
+
+    for (const [id, peer] of room.peers.entries()) {
+      if (id !== client.peerId) {
+        deliver(peer);
+      }
+    }
+  }
+
+  function handleTextMessage(client, rawText) {
+    let msg;
+    try {
+      msg = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'join' && typeof msg.roomId === 'string') {
+      const cleanRoom = msg.roomId.trim().slice(0, 128);
+      if (!/^[a-fA-F0-9]{16,128}$/.test(cleanRoom)) {
+        sendJson(client, { type: 'error', message: 'Invalid roomId format' });
+        return;
+      }
+
+      leaveRoom(client);
+
+      let room = rooms.get(cleanRoom);
+      if (!room) {
+        const currentIpRooms = roomCountByIp.get(client.ip) || 0;
+        if (currentIpRooms >= maxRoomsPerIp) {
+          sendJson(client, { type: 'error', message: 'Too many active rooms from your IP' });
+          return;
+        }
+        const requestedMax = msg.multiRecipient ? Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50) : 2;
+        room = {
+          peers: new Map(),
+          maxPeers: requestedMax,
+          creatorIp: client.ip,
+          lastActivity: Date.now(),
+        };
+        rooms.set(cleanRoom, room);
+        roomCountByIp.set(client.ip, currentIpRooms + 1);
+      } else if (msg.multiRecipient) {
+        const requestedMax = Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50);
+        room.maxPeers = Math.max(room.maxPeers, requestedMax);
+      }
+
+      if (room.peers.size >= room.maxPeers) {
+        sendJson(client, { type: 'room-full', roomId: cleanRoom, maxPeers: room.maxPeers });
+        return;
+      }
+
+      const existingPeers = [];
+      for (const [id, peer] of room.peers.entries()) {
+        existingPeers.push({ peerId: id, clientInfo: peer.clientInfo || {} });
+      }
+
+      room.peers.set(client.peerId, client);
+      room.lastActivity = Date.now();
+      client.roomId = cleanRoom;
+      client.clientInfo = msg.clientInfo && typeof msg.clientInfo === 'object' ? msg.clientInfo : {};
+
+      sendJson(client, {
+        type: 'joined',
+        roomId: cleanRoom,
+        peerId: client.peerId,
+        peerCount: room.peers.size,
+        maxPeers: room.maxPeers,
+        isInitiator: room.peers.size === 1,
+        peers: existingPeers,
+      });
+
+      for (const [id, peer] of room.peers.entries()) {
+        if (id !== client.peerId) {
+          sendJson(peer, {
+            type: 'peer-joined',
+            peerId: client.peerId,
+            clientInfo: client.clientInfo,
+          });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'leave') {
+      leaveRoom(client);
+      return;
+    }
+
+    if (
+      msg.type === 'key-exchange' ||
+      msg.type === 'offer' ||
+      msg.type === 'answer' ||
+      msg.type === 'ice' ||
+      msg.type === 'transport-switch'
+    ) {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      room.lastActivity = Date.now();
+      const envelope = { ...msg, from: client.peerId };
+      for (const [id, peer] of room.peers.entries()) {
+        if (id === client.peerId) continue;
+        if (msg.to && msg.to !== id) continue;
+        sendJson(peer, envelope);
+      }
+    }
+  }
+
+  function closeClient(client) {
+    if (client.closed) return;
+    client.closed = true;
+    clients.delete(client);
+
+    const prevIpConn = connCountByIp.get(client.ip) || 0;
+    if (prevIpConn <= 1) connCountByIp.delete(client.ip);
+    else connCountByIp.set(client.ip, prevIpConn - 1);
+
+    leaveRoom(client);
+    for (const sender of client.waitingSenders) {
+      if (!sender.closed && !sender.socket.destroyed) {
+        sender.pausedForDrain = false;
+        sender.socket.resume();
+      }
+    }
+    client.waitingSenders.clear();
+    if (!client.socket.destroyed) {
+      try {
+        client.socket.end(encodeWsFrame(0x08, Buffer.alloc(0)));
+      } catch {
+        client.socket.destroy();
+      }
+    }
+  }
+
+  httpServer.on('upgrade', (req, socket) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    if (urlPath !== '/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const ip = getClientIp(req, trustProxy);
+    const activeFromIp = connCountByIp.get(ip) || 0;
+    if (activeFromIp >= maxConnPerIp) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const key = req.headers['sec-websocket-key'];
+    if (!key) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const accept = crypto
+      .createHash('sha1')
+      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+      .digest('base64');
+
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept}`,
+        '\r\n',
+      ].join('\r\n')
+    );
+
+    socket.setNoDelay(true);
+
+    const peerIdBytes = crypto.randomBytes(8);
+    const client = {
+      peerId: peerIdBytes.toString('hex'),
+      peerIdBytes,
+      ip,
+      socket,
+      roomId: null,
+      clientInfo: {},
+      closed: false,
+      pausedForDrain: false,
+      waitingSenders: new Set(),
+      buffer: Buffer.alloc(0),
+      fragOpcode: null,
+      fragChunks: [],
+      fragLength: 0,
+      lastPong: Date.now(),
+    };
+
+    clients.add(client);
+    connCountByIp.set(ip, activeFromIp + 1);
+
+    socket.on('drain', () => {
+      for (const sender of client.waitingSenders) {
+        if (!sender.closed && !sender.socket.destroyed && sender.pausedForDrain) {
+          sender.pausedForDrain = false;
+          sender.socket.resume();
+        }
+      }
+      client.waitingSenders.clear();
+    });
+
+    socket.on('data', (chunk) => {
+      client.buffer = client.buffer.length === 0 ? chunk : Buffer.concat([client.buffer, chunk]);
+
+      while (client.buffer.length >= 2) {
+        const b0 = client.buffer[0];
+        const b1 = client.buffer[1];
+        const fin = (b0 & 0x80) !== 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+
+        if (payloadLen === 126) {
+          if (client.buffer.length < 4) return;
+          payloadLen = client.buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (client.buffer.length < 10) return;
+          const bigLen = client.buffer.readBigUInt64BE(2);
+          if (bigLen > BigInt(MAX_WS_PAYLOAD)) {
+            closeClient(client);
+            return;
+          }
+          payloadLen = Number(bigLen);
+          offset = 10;
+        }
+
+        if (payloadLen > MAX_WS_PAYLOAD) {
+          closeClient(client);
+          return;
+        }
+
+        const maskSize = masked ? 4 : 0;
+        if (client.buffer.length < offset + maskSize + payloadLen) return;
+
+        const payload = Buffer.allocUnsafe(payloadLen);
+        if (masked) {
+          const mask = client.buffer.subarray(offset, offset + 4);
+          const raw = client.buffer.subarray(offset + 4, offset + 4 + payloadLen);
+          for (let i = 0; i < payloadLen; i++) {
+            payload[i] = raw[i] ^ mask[i & 3];
+          }
+        } else {
+          client.buffer.copy(payload, 0, offset, offset + payloadLen);
+        }
+
+        client.buffer = client.buffer.subarray(offset + maskSize + payloadLen);
+
+        if (opcode === 0x08) {
+          closeClient(client);
+          return;
+        }
+        if (opcode === 0x09) {
+          sendWsFrame(client, 0x0a, payload);
+          continue;
+        }
+        if (opcode === 0x0a) {
+          client.lastPong = Date.now();
+          continue;
+        }
+
+        if (opcode === 0x00) {
+          if (client.fragOpcode === null) continue;
+          client.fragLength += payload.length;
+          if (client.fragLength > MAX_WS_PAYLOAD) {
+            closeClient(client);
+            return;
+          }
+          client.fragChunks.push(payload);
+          if (fin) {
+            const full = Buffer.concat(client.fragChunks, client.fragLength);
+            const finalOp = client.fragOpcode;
+            client.fragOpcode = null;
+            client.fragChunks = [];
+            client.fragLength = 0;
+            if (finalOp === 0x01) handleTextMessage(client, full.toString('utf8'));
+            else if (finalOp === 0x02) forwardBinaryRelay(client, full);
+          }
+        } else if (!fin) {
+          client.fragOpcode = opcode;
+          client.fragChunks = [payload];
+          client.fragLength = payload.length;
+        } else if (opcode === 0x01) {
+          handleTextMessage(client, payload.toString('utf8'));
+        } else if (opcode === 0x02) {
+          forwardBinaryRelay(client, payload);
+        }
+      }
+    });
+
+    socket.on('error', () => closeClient(client));
+    socket.on('close', () => closeClient(client));
+  });
+
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    for (const client of clients) {
+      if (client.closed || client.socket.destroyed) {
+        closeClient(client);
+        continue;
+      }
+      sendWsFrame(client, 0x09, Buffer.alloc(0));
+    }
+    for (const [roomId, room] of rooms.entries()) {
+      if (now - room.lastActivity > idleRoomTtlMs) {
+        destroyRoom(roomId, 'Room closed due to inactivity');
+      }
+    }
+  }, 25000);
+  heartbeat.unref();
+
+  return {
+    httpServer,
+    rooms,
+    clients,
+    listen() {
+      return new Promise((resolve, reject) => {
+        httpServer.once('error', reject);
+        httpServer.listen(port, host, () => {
+          httpServer.off('error', reject);
+          resolve(httpServer.address());
+        });
+      });
+    },
+    close() {
+      clearInterval(heartbeat);
+      for (const client of [...clients]) {
+        closeClient(client);
+      }
+      return new Promise((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMain) {
+  const port = Number(process.env.PORT || 3000);
+  const host = process.env.HOST || '0.0.0.0';
+  const server = createFreeSendServer({ port, host });
+  server.listen().then((addr) => {
+    const displayHost = addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address;
+    console.log(`FreeSend server running at http://${displayHost}:${addr.port}`);
+    console.log(`WebSocket signaling & unlimited blind E2EE relay at ws://${displayHost}:${addr.port}/ws`);
+  });
+}

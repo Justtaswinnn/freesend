@@ -1,0 +1,8 @@
+node_modules/
+downloads/
+*.freesend-part
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+.DS_Store
+Thumbs.db

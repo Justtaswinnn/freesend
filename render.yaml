@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: freesend
+    runtime: node
+    plan: free
+    buildCommand: "echo Zero dependencies — ready"
+    startCommand: "node server/server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: TRUST_PROXY
+        value: "true"

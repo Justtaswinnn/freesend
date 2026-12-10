@@ -1,0 +1,18 @@
+{
+  "name": "freesend",
+  "version": "1.0.0",
+  "description": "Free, unlimited, end-to-end encrypted P2P file & text transfer (Web + Node.js CLI) with zero file size caps",
+  "type": "module",
+  "main": "server/server.js",
+  "bin": {
+    "freesend": "./cli/index.js"
+  },
+  "scripts": {
+    "start": "node server/server.js",
+    "serve": "node server/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

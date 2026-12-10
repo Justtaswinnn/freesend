@@ -1,0 +1,906 @@
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use aes_gcm::Aes256Gcm;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter};
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use walkdir::WalkDir;
+
+use crate::crypto::{
+    create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame, EphemeralIdentity,
+};
+use crate::protocol::{
+    derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, ACK_INTERVAL_CHUNKS,
+    CHUNK_SIZE, FRAME_ACK, FRAME_CHUNK, FRAME_CONTROL, ROLE_INITIATOR, ROLE_RESPONDER,
+    WINDOW_BYTES,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileEntry {
+    pub full_path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestFile {
+    pub name: String,
+    pub relative_path: String,
+    pub size: u64,
+    #[serde(rename = "type")]
+    pub mime_type: String,
+}
+
+pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, String> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let path = Path::new(raw);
+        let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read {raw}: {e}"))?;
+        if meta.is_file() {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file.bin".to_string());
+            out.push(LocalFileEntry {
+                full_path: path.to_string_lossy().to_string(),
+                name: name.clone(),
+                relative_path: name,
+                size: meta.len(),
+            });
+        } else if meta.is_dir() {
+            let root_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "folder".to_string());
+            for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
+                if entry.file_type().is_file() {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(path)
+                        .map_err(|e| e.to_string())?;
+                    let rel_posix = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let relative_path = if rel_posix.is_empty() {
+                        root_name.clone()
+                    } else {
+                        format!("{root_name}/{rel_posix}")
+                    };
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push(LocalFileEntry {
+                        full_path: entry.path().to_string_lossy().to_string(),
+                        name: entry.file_name().to_string_lossy().to_string(),
+                        relative_path,
+                        size,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    let mut rel = PathBuf::new();
+    for seg in relative_path.replace('\\', "/").split('/') {
+        if !seg.is_empty() && seg != "." && seg != ".." {
+            rel.push(seg);
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push("download.bin");
+    }
+    let joined = out_dir.join(rel);
+    if !joined.starts_with(out_dir) {
+        return Err(format!("Blocked unsafe path: {relative_path}"));
+    }
+    Ok(joined)
+}
+
+async fn hash_file_prefix(path: &Path, byte_count: u64) -> Result<Sha256, String> {
+    let mut hasher = Sha256::new();
+    if byte_count == 0 {
+        return Ok(hasher);
+    }
+    let mut file = File::open(path)
+        .await
+        .map_err(|e| format!("Failed opening partial file: {e}"))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut remaining = byte_count;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .await
+            .map_err(|e| format!("Failed hashing prefix: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(hasher)
+}
+
+fn encode_tcp_packet(frame: &[u8]) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(4 + frame.len());
+    pkt.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    pkt.extend_from_slice(frame);
+    pkt
+}
+
+async fn write_tcp_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), String> {
+    stream
+        .write_all(&encode_tcp_packet(frame))
+        .await
+        .map_err(|e| format!("TCP write failed: {e}"))
+}
+
+async fn read_tcp_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| format!("TCP read length failed: {e}"))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > 8 * 1024 * 1024 {
+        return Err("TCP frame too large".to_string());
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("TCP read payload failed: {e}"))?;
+    Ok(buf)
+}
+
+#[derive(Default)]
+pub struct DesktopSessionManager {
+    pub active_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    pub pending_accept: Mutex<Option<oneshot::Sender<String>>>,
+}
+
+impl DesktopSessionManager {
+    pub async fn cancel_active(&self) {
+        if let Some(tx) = self.active_cancel.lock().await.take() {
+            let _ = tx.send(());
+        }
+        if let Some(tx) = self.pending_accept.lock().await.take() {
+            drop(tx);
+        }
+    }
+}
+
+struct SendPeerState {
+    id: String,
+    name: String,
+    identity: Option<EphemeralIdentity>,
+    cipher: Option<Arc<Aes256Gcm>>,
+    safety_code: Option<String>,
+    send_seq: Arc<Mutex<u64>>,
+    last_seq_by_role: HashMap<u32, u64>,
+    acked_by_file: Arc<Mutex<HashMap<u32, u64>>>,
+    ack_notify: Arc<Notify>,
+    manifest_sent: bool,
+    transferring: bool,
+}
+
+pub async fn run_desktop_send(
+    app: AppHandle,
+    manager: Arc<DesktopSessionManager>,
+    server_url: String,
+    join_code: String,
+    device_name: String,
+    files: Vec<LocalFileEntry>,
+    text: Option<String>,
+    multi_recipient: bool,
+) -> Result<(), String> {
+    manager.cancel_active().await;
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    *manager.active_cancel.lock().await = Some(cancel_tx);
+
+    let room_id = derive_room_id(&join_code)?;
+    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+
+    let (ws_stream, _) = connect_async(&server_url)
+        .await
+        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    let (ws_write_raw, mut ws_read) = ws_stream.split();
+    let (ws_tx, mut ws_rx) = mpsc::channel::<Message>(64);
+
+    let writer_task = tokio::spawn(async move {
+        let mut ws_write = ws_write_raw;
+        while let Some(msg) = ws_rx.recv().await {
+            if ws_write.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Optional local TCP listener for LAN-speed CLI/Desktop peers
+    let tcp_listener = TcpListener::bind("0.0.0.0:0").await.ok();
+    let tcp_port = tcp_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port());
+    if let Some(listener) = tcp_listener {
+        tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let _ = tcp_port; // Reserved for LAN TCP endpoint advertisement when paired with CLI/Desktop
+
+    let join_msg = serde_json::json!({
+        "type": "join",
+        "roomId": room_id,
+        "multiRecipient": multi_recipient,
+        "maxPeers": if multi_recipient { 25 } else { 2 },
+        "clientInfo": {
+            "deviceName": device_name,
+            "role": "sender",
+            "supportsWebRTC": false,
+            "isDesktop": true
+        }
+    });
+    let _ = ws_tx.send(Message::Text(join_msg.to_string().into())).await;
+
+    let mut peers: HashMap<String, SendPeerState> = HashMap::new();
+    let files_arc = Arc::new(files);
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                break;
+            }
+            maybe_msg = ws_read.next() => {
+                let Some(Ok(msg)) = maybe_msg else { break; };
+                match msg {
+                    Message::Text(txt) => {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if msg_type == "joined" {
+                            if let Some(arr) = val.get("peers").and_then(|v| v.as_array()) {
+                                for p in arr {
+                                    if let Some(pid) = p.get("peerId").and_then(|v| v.as_str()) {
+                                        let role = p.pointer("/clientInfo/role").and_then(|v| v.as_str()).unwrap_or("");
+                                        if role != "sender" {
+                                            init_send_peer(&mut peers, pid, "Remote Peer", &ws_tx, &device_name).await;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if msg_type == "peer-joined" {
+                            if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
+                                let role = val.pointer("/clientInfo/role").and_then(|v| v.as_str()).unwrap_or("");
+                                if role != "sender" {
+                                    let pname = val.pointer("/clientInfo/deviceName").and_then(|v| v.as_str()).unwrap_or("Remote Peer");
+                                    init_send_peer(&mut peers, pid, pname, &ws_tx, &device_name).await;
+                                }
+                            }
+                        } else if msg_type == "key-exchange" {
+                            let Some(from_id) = val.get("from").and_then(|v| v.as_str()) else { continue; };
+                            let role = val.pointer("/capabilities/role").and_then(|v| v.as_str()).unwrap_or("");
+                            if role == "sender" { continue; }
+                            let pname = val.pointer("/capabilities/deviceName").and_then(|v| v.as_str()).unwrap_or("Remote Peer");
+                            init_send_peer(&mut peers, from_id, pname, &ws_tx, &device_name).await;
+                            let Some(remote_pub) = val.get("publicKeyBase64").and_then(|v| v.as_str()) else { continue; };
+
+                            if let Some(peer) = peers.get_mut(from_id) {
+                                peer.name = pname.to_string();
+                                if peer.cipher.is_none() {
+                                    if let Some(ident) = peer.identity.take() {
+                                        let derived = derive_session_key(
+                                            ident.secret,
+                                            &ident.public_key_b64,
+                                            remote_pub,
+                                            &join_code,
+                                        )?;
+                                        peer.cipher = Some(Arc::new(derived.cipher));
+                                        peer.safety_code = Some(derived.safety_code.clone());
+                                        let _ = app.emit("freesend://send-event", serde_json::json!({
+                                            "kind": "peer-ready",
+                                            "peerId": peer.id,
+                                            "peerName": peer.name,
+                                            "safetyCode": derived.safety_code,
+                                            "transport": "relay"
+                                        }));
+                                    }
+                                }
+                                if !peer.manifest_sent {
+                                    if let Some(cipher) = &peer.cipher {
+                                        peer.manifest_sent = true;
+                                        let manifest: Vec<ManifestFile> = files_arc.iter().map(|f| ManifestFile {
+                                            name: f.name.clone(),
+                                            relative_path: f.relative_path.clone(),
+                                            size: f.size,
+                                            mime_type: "application/octet-stream".to_string(),
+                                        }).collect();
+                                        let ctrl = serde_json::json!({
+                                            "kind": "manifest",
+                                            "files": manifest,
+                                            "text": text,
+                                        });
+                                        let mut seq_guard = peer.send_seq.lock().await;
+                                        let seq = *seq_guard;
+                                        *seq_guard += 1;
+                                        drop(seq_guard);
+                                        let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, ctrl.to_string().as_bytes())?;
+                                        let _ = ws_tx.send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc).into())).await;
+                                    }
+                                }
+                            }
+                        } else if msg_type == "peer-left" {
+                            if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
+                                peers.remove(pid);
+                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                                    "kind": "peer-left",
+                                    "peerId": pid
+                                }));
+                            }
+                        }
+                    }
+                    Message::Binary(bin) => {
+                        let Ok((_, peer_id, frame)) = unwrap_relay_frame(&bin) else { continue; };
+                        let Some(peer) = peers.get_mut(&peer_id) else { continue; };
+                        let Some(cipher) = peer.cipher.clone() else { continue; };
+                        let Ok(dec) = decrypt_frame(&cipher, frame, Some(&mut peer.last_seq_by_role)) else { continue; };
+                        if dec.frame_type == FRAME_ACK {
+                            peer.acked_by_file.lock().await.insert(dec.meta_a, dec.meta_b);
+                            peer.ack_notify.notify_waiters();
+                        } else if dec.frame_type == FRAME_CONTROL {
+                            let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
+                            let kind = ctrl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            if kind == "accept" && !peer.transferring {
+                                peer.transferring = true;
+                                let offsets: HashMap<u32, u64> = ctrl
+                                    .get("offsets")
+                                    .and_then(|v| v.as_object())
+                                    .map(|obj| {
+                                        obj.iter()
+                                            .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_u64()?)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+
+                                let task_app = app.clone();
+                                let task_files = files_arc.clone();
+                                let task_ws = ws_tx.clone();
+                                let task_peer_id = peer.id.clone();
+                                let task_peer_name = peer.name.clone();
+                                let task_seq = peer.send_seq.clone();
+                                let task_acked = peer.acked_by_file.clone();
+                                let task_notify = peer.ack_notify.clone();
+
+                                tokio::spawn(async move {
+                                    let _ = stream_files_rust(
+                                        &task_app,
+                                        &task_ws,
+                                        &task_peer_id,
+                                        &task_peer_name,
+                                        &cipher,
+                                        task_seq,
+                                        task_acked,
+                                        task_notify,
+                                        &task_files,
+                                        total_bytes,
+                                        offsets,
+                                    ).await;
+                                });
+                            } else if kind == "transfer-ack" {
+                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                                    "kind": "peer-complete",
+                                    "peerId": peer.id,
+                                    "peerName": peer.name,
+                                    "totalBytes": total_bytes
+                                }));
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    drop(ws_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn init_send_peer(
+    peers: &mut HashMap<String, SendPeerState>,
+    peer_id: &str,
+    peer_name: &str,
+    ws_tx: &mpsc::Sender<Message>,
+    device_name: &str,
+) {
+    if peers.contains_key(peer_id) {
+        return;
+    }
+    let Ok(ident) = create_ephemeral_keypair() else { return; };
+    let msg = serde_json::json!({
+        "type": "key-exchange",
+        "to": peer_id,
+        "publicKeyBase64": ident.public_key_b64,
+        "capabilities": {
+            "deviceName": device_name,
+            "role": "sender",
+            "supportsWebRTC": false,
+            "isDesktop": true
+        }
+    });
+    let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
+    peers.insert(
+        peer_id.to_string(),
+        SendPeerState {
+            id: peer_id.to_string(),
+            name: peer_name.to_string(),
+            identity: Some(ident),
+            cipher: None,
+            safety_code: None,
+            send_seq: Arc::new(Mutex::new(1)),
+            last_seq_by_role: HashMap::new(),
+            acked_by_file: Arc::new(Mutex::new(HashMap::new())),
+            ack_notify: Arc::new(Notify::new()),
+            manifest_sent: false,
+            transferring: false,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_files_rust(
+    app: &AppHandle,
+    ws_tx: &mpsc::Sender<Message>,
+    peer_id: &str,
+    peer_name: &str,
+    cipher: &Aes256Gcm,
+    send_seq: Arc<Mutex<u64>>,
+    acked_by_file: Arc<Mutex<HashMap<u32, u64>>>,
+    ack_notify: Arc<Notify>,
+    files: &[LocalFileEntry],
+    total_bytes: u64,
+    offsets: HashMap<u32, u64>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let mut total_sent: u64 = 0;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut last_emit = Instant::now();
+
+    for (idx, f) in files.iter().enumerate() {
+        let file_index = idx as u32;
+        let resume_off = offsets.get(&file_index).copied().unwrap_or(0).min(f.size);
+        let path = Path::new(&f.full_path);
+        let mut hasher = hash_file_prefix(path, resume_off).await?;
+        if resume_off > 0 {
+            total_sent += resume_off;
+            acked_by_file.lock().await.insert(file_index, resume_off);
+        }
+
+        let mut file = File::open(path)
+            .await
+            .map_err(|e| format!("Cannot open {}: {e}", f.full_path))?;
+        if resume_off > 0 {
+            file.seek(std::io::SeekFrom::Start(resume_off))
+                .await
+                .map_err(|e| format!("Seek failed: {e}"))?;
+        }
+
+        let mut offset = resume_off;
+        while offset < f.size {
+            loop {
+                let acked = acked_by_file.lock().await.get(&file_index).copied().unwrap_or(0);
+                if offset.saturating_sub(acked) < WINDOW_BYTES {
+                    break;
+                }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    ack_notify.notified(),
+                )
+                .await;
+            }
+
+            let to_read = ((f.size - offset) as usize).min(CHUNK_SIZE);
+            let n = file
+                .read(&mut buf[..to_read])
+                .await
+                .map_err(|e| format!("Read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let slice = &buf[..n];
+            hasher.update(slice);
+
+            let mut seq_guard = send_seq.lock().await;
+            let seq = *seq_guard;
+            *seq_guard += 1;
+            drop(seq_guard);
+
+            let enc = encrypt_frame(cipher, FRAME_CHUNK, ROLE_INITIATOR, seq, file_index, offset, slice)?;
+            ws_tx
+                .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
+                .await
+                .map_err(|_| "Relay closed".to_string())?;
+
+            offset += n as u64;
+            total_sent += n as u64;
+
+            if last_emit.elapsed().as_millis() >= 120 || total_sent == total_bytes {
+                last_emit = Instant::now();
+                let secs = started.elapsed().as_secs_f64().max(0.05);
+                let _ = app.emit(
+                    "freesend://send-event",
+                    serde_json::json!({
+                        "kind": "progress",
+                        "peerId": peer_id,
+                        "peerName": peer_name,
+                        "sentBytes": total_sent,
+                        "totalBytes": total_bytes,
+                        "speed": (total_sent as f64) / secs,
+                        "file": f.relative_path,
+                    }),
+                );
+            }
+        }
+
+        let sha256 = hex::encode(hasher.finalize());
+        let mut seq_guard = send_seq.lock().await;
+        let seq = *seq_guard;
+        *seq_guard += 1;
+        drop(seq_guard);
+        let done_ctrl = serde_json::json!({
+            "kind": "file-done",
+            "fileIndex": file_index,
+            "sha256": sha256
+        });
+        let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, done_ctrl.to_string().as_bytes())?;
+        ws_tx
+            .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
+            .await
+            .map_err(|_| "Relay closed".to_string())?;
+    }
+
+    let mut seq_guard = send_seq.lock().await;
+    let seq = *seq_guard;
+    *seq_guard += 1;
+    drop(seq_guard);
+    let end_ctrl = serde_json::json!({ "kind": "transfer-complete" });
+    let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, end_ctrl.to_string().as_bytes())?;
+    let _ = ws_tx
+        .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
+        .await;
+
+    Ok(())
+}
+
+struct OpenReceiveWriter {
+    writer: BufWriter<File>,
+    part_path: PathBuf,
+    final_path: PathBuf,
+    hasher: Sha256,
+}
+
+pub async fn run_desktop_receive(
+    app: AppHandle,
+    manager: Arc<DesktopSessionManager>,
+    server_url: String,
+    code_or_url: String,
+    default_out_dir: String,
+    device_name: String,
+) -> Result<(), String> {
+    manager.cancel_active().await;
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    *manager.active_cancel.lock().await = Some(cancel_tx);
+
+    let join_code = format_join_code(&code_or_url);
+    let room_id = derive_room_id(&join_code)?;
+
+    let (ws_stream, _) = connect_async(&server_url)
+        .await
+        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+
+    let join_msg = serde_json::json!({
+        "type": "join",
+        "roomId": room_id,
+        "clientInfo": {
+            "deviceName": device_name,
+            "role": "receiver",
+            "supportsWebRTC": false,
+            "isDesktop": true
+        }
+    });
+    ws_write
+        .send(Message::Text(join_msg.to_string().into()))
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut identity = Some(create_ephemeral_keypair()?);
+    let mut sent_key = false;
+    let mut sender_peer_id: Option<String> = None;
+    let mut cipher: Option<Aes256Gcm> = None;
+    let mut send_seq: u64 = 1;
+    let mut last_seq_by_role: HashMap<u32, u64> = HashMap::new();
+
+    let mut manifest: Vec<ManifestFile> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut received_total: u64 = 0;
+    let mut out_dir = PathBuf::from(default_out_dir);
+    let mut writers: HashMap<u32, OpenReceiveWriter> = HashMap::new();
+    let mut file_received: HashMap<u32, u64> = HashMap::new();
+    let mut chunks_since_ack: HashMap<u32, usize> = HashMap::new();
+    let mut started = Instant::now();
+    let mut last_emit = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                break;
+            }
+            maybe_msg = ws_read.next() => {
+                let Some(Ok(msg)) = maybe_msg else { break; };
+                match msg {
+                    Message::Text(txt) => {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if msg_type == "room-full" {
+                            let _ = app.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": "Room is full" }));
+                            break;
+                        } else if msg_type == "joined" {
+                            if let Some(arr) = val.get("peers").and_then(|v| v.as_array()) {
+                                for p in arr {
+                                    if p.pointer("/clientInfo/role").and_then(|v| v.as_str()) == Some("sender") {
+                                        if let Some(pid) = p.get("peerId").and_then(|v| v.as_str()) {
+                                            sender_peer_id = Some(pid.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if let (Some(pid), Some(ref ident)) = (&sender_peer_id, &identity) {
+                                if !sent_key {
+                                    sent_key = true;
+                                    let ke = serde_json::json!({
+                                        "type": "key-exchange",
+                                        "to": pid,
+                                        "publicKeyBase64": ident.public_key_b64,
+                                        "capabilities": { "deviceName": device_name, "role": "receiver", "supportsWebRTC": false, "isDesktop": true }
+                                    });
+                                    let _ = ws_write.send(Message::Text(ke.to_string().into())).await;
+                                }
+                            }
+                        } else if msg_type == "peer-joined" {
+                            if val.pointer("/clientInfo/role").and_then(|v| v.as_str()) == Some("sender") {
+                                if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
+                                    sender_peer_id = Some(pid.to_string());
+                                    if let Some(ref ident) = identity {
+                                        if !sent_key {
+                                            sent_key = true;
+                                            let ke = serde_json::json!({
+                                                "type": "key-exchange",
+                                                "to": pid,
+                                                "publicKeyBase64": ident.public_key_b64,
+                                                "capabilities": { "deviceName": device_name, "role": "receiver", "supportsWebRTC": false, "isDesktop": true }
+                                            });
+                                            let _ = ws_write.send(Message::Text(ke.to_string().into())).await;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if msg_type == "key-exchange" {
+                            let role = val.pointer("/capabilities/role").and_then(|v| v.as_str()).unwrap_or("");
+                            if role == "receiver" { continue; }
+                            let Some(from_id) = val.get("from").and_then(|v| v.as_str()) else { continue; };
+                            let Some(remote_pub) = val.get("publicKeyBase64").and_then(|v| v.as_str()) else { continue; };
+                            let pname = val.pointer("/capabilities/deviceName").and_then(|v| v.as_str()).unwrap_or("Sender");
+                            sender_peer_id = Some(from_id.to_string());
+
+                            if let Some(ident) = identity.take() {
+                                if !sent_key {
+                                    sent_key = true;
+                                    let ke = serde_json::json!({
+                                        "type": "key-exchange",
+                                        "to": from_id,
+                                        "publicKeyBase64": ident.public_key_b64,
+                                        "capabilities": { "deviceName": device_name, "role": "receiver", "supportsWebRTC": false, "isDesktop": true }
+                                    });
+                                    let _ = ws_write.send(Message::Text(ke.to_string().into())).await;
+                                }
+                                let derived = derive_session_key(ident.secret, &ident.public_key_b64, remote_pub, &join_code)?;
+                                cipher = Some(derived.cipher);
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "ready",
+                                    "peerName": pname,
+                                    "safetyCode": derived.safety_code,
+                                    "transport": "relay"
+                                }));
+                            }
+                        }
+                    }
+                    Message::Binary(bin) => {
+                        let Some(ref c) = cipher else { continue; };
+                        let Ok((_, _, frame)) = unwrap_relay_frame(&bin) else { continue; };
+                        let dec = decrypt_frame(c, frame, Some(&mut last_seq_by_role))?;
+
+                        if dec.frame_type == FRAME_CONTROL {
+                            let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
+                            let kind = ctrl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            if kind == "manifest" {
+                                manifest = ctrl.get("files")
+                                    .and_then(|v| serde_json::from_value::<Vec<ManifestFile>>(v.clone()).ok())
+                                    .unwrap_or_default();
+                                total_bytes = manifest.iter().map(|f| f.size).sum();
+                                let text = ctrl.get("text").and_then(|v| v.as_str());
+
+                                let (acc_tx, acc_rx) = oneshot::channel::<String>();
+                                *manager.pending_accept.lock().await = Some(acc_tx);
+
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "manifest",
+                                    "files": manifest,
+                                    "text": text,
+                                    "totalBytes": total_bytes
+                                }));
+
+                                if manifest.is_empty() {
+                                    break;
+                                }
+
+                                let Ok(chosen_dir) = acc_rx.await else {
+                                    let dec_msg = serde_json::json!({ "kind": "decline" });
+                                    let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, dec_msg.to_string().as_bytes())?;
+                                    let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                                    break;
+                                };
+
+                                out_dir = PathBuf::from(chosen_dir);
+                                fs::create_dir_all(&out_dir).await.map_err(|e| e.to_string())?;
+
+                                // Detect partial .freesend-part files for cross-reconnect resume
+                                let mut offsets: HashMap<String, u64> = HashMap::new();
+                                for (i, f) in manifest.iter().enumerate() {
+                                    let final_path = sanitize_output_path(&out_dir, &f.relative_path)?;
+                                    let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
+                                    if let Ok(meta) = fs::metadata(&part_path).await {
+                                        if meta.is_file() && meta.len() > 0 && meta.len() < f.size {
+                                            let off = meta.len();
+                                            let hasher = hash_file_prefix(&part_path, off).await?;
+                                            let file = OpenOptions::new().append(true).open(&part_path).await.map_err(|e| e.to_string())?;
+                                            writers.insert(i as u32, OpenReceiveWriter {
+                                                writer: BufWriter::new(file),
+                                                part_path,
+                                                final_path,
+                                                hasher,
+                                            });
+                                            file_received.insert(i as u32, off);
+                                            received_total += off;
+                                            offsets.insert(i.to_string(), off);
+                                        }
+                                    }
+                                }
+
+                                started = Instant::now();
+                                let acc_msg = serde_json::json!({ "kind": "accept", "offsets": offsets });
+                                let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
+                                send_seq += 1;
+                                ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await.map_err(|e| e.to_string())?;
+                            } else if kind == "file-done" {
+                                let idx = ctrl.get("fileIndex").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                if let Some(mut entry) = writers.remove(&idx) {
+                                    entry.writer.flush().await.map_err(|e| e.to_string())?;
+                                    drop(entry.writer);
+                                    if let Some(expected) = ctrl.get("sha256").and_then(|v| v.as_str()) {
+                                        let actual = hex::encode(entry.hasher.finalize());
+                                        if actual != expected {
+                                            let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                                "kind": "error",
+                                                "message": format!("SHA-256 mismatch on {}", entry.final_path.display())
+                                            }));
+                                            break;
+                                        }
+                                    }
+                                    fs::rename(&entry.part_path, &entry.final_path).await.map_err(|e| e.to_string())?;
+                                }
+                                let acked = file_received.get(&idx).copied().unwrap_or(0);
+                                let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, acked, &[])?;
+                                send_seq += 1;
+                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                            } else if kind == "transfer-complete" {
+                                let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
+                                let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
+                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "complete",
+                                    "outDir": out_dir.to_string_lossy(),
+                                    "totalBytes": received_total
+                                }));
+                                break;
+                            }
+                        } else if dec.frame_type == FRAME_CHUNK {
+                            let idx = dec.meta_a;
+                            let Some(meta) = manifest.get(idx as usize) else { continue; };
+                            if !writers.contains_key(&idx) {
+                                let final_path = sanitize_output_path(&out_dir, &meta.relative_path)?;
+                                if let Some(parent) = final_path.parent() {
+                                    fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+                                }
+                                let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
+                                let file = File::create(&part_path).await.map_err(|e| e.to_string())?;
+                                writers.insert(idx, OpenReceiveWriter {
+                                    writer: BufWriter::with_capacity(256 * 1024, file),
+                                    part_path,
+                                    final_path,
+                                    hasher: Sha256::new(),
+                                });
+                            }
+
+                            if let Some(entry) = writers.get_mut(&idx) {
+                                entry.hasher.update(&dec.plaintext);
+                                entry.writer.write_all(&dec.plaintext).await.map_err(|e| e.to_string())?;
+                            }
+
+                            let done = file_received.get(&idx).copied().unwrap_or(0) + dec.plaintext.len() as u64;
+                            file_received.insert(idx, done);
+                            received_total += dec.plaintext.len() as u64;
+
+                            let since_ack = chunks_since_ack.get(&idx).copied().unwrap_or(0) + 1;
+                            if since_ack >= ACK_INTERVAL_CHUNKS {
+                                chunks_since_ack.insert(idx, 0);
+                                let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, done, &[])?;
+                                send_seq += 1;
+                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                            } else {
+                                chunks_since_ack.insert(idx, since_ack);
+                            }
+
+                            if last_emit.elapsed().as_millis() >= 120 || received_total == total_bytes {
+                                last_emit = Instant::now();
+                                let secs = started.elapsed().as_secs_f64().max(0.05);
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "progress",
+                                    "receivedBytes": received_total,
+                                    "totalBytes": total_bytes,
+                                    "speed": (received_total as f64) / secs,
+                                    "file": meta.relative_path,
+                                }));
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// Keep TCP helpers referenced for LAN direct transport extensions
+#[allow(dead_code)]
+async fn _tcp_helpers_keepalive(mut s: TcpStream) -> Result<(), String> {
+    write_tcp_frame(&mut s, &[]).await?;
+    let _ = read_tcp_frame(&mut s).await?;
+    Ok(())
+}
