@@ -3,11 +3,12 @@ mod embedded_server;
 mod protocol;
 mod transfer;
 mod updater;
+mod upnp;
 
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::protocol::generate_join_code;
 use crate::transfer::{
@@ -18,6 +19,8 @@ use crate::transfer::{
 #[derive(Default)]
 struct EmbeddedServerState {
     port: Mutex<Option<u16>>,
+    wan_info: Mutex<Option<upnp::WanPortInfo>>,
+    upnp_lease: tokio::sync::Mutex<Option<upnp::UpnpLease>>,
 }
 
 fn detect_lan_ipv4() -> Option<String> {
@@ -45,6 +48,7 @@ struct PlatformInfo {
     app_version: String,
     lan_ip: Option<String>,
     embedded_port: Option<u16>,
+    wan_info: Option<upnp::WanPortInfo>,
 }
 
 #[tauri::command]
@@ -57,6 +61,7 @@ fn get_platform_info(server_state: State<'_, EmbeddedServerState>) -> PlatformIn
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "FreeSend PC".to_string());
     let embedded_port = *server_state.port.lock().unwrap_or_else(|e| e.into_inner());
+    let wan_info = server_state.wan_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
     PlatformInfo {
         is_desktop: true,
         downloads_dir: downloads,
@@ -64,7 +69,50 @@ fn get_platform_info(server_state: State<'_, EmbeddedServerState>) -> PlatformIn
         app_version: updater::current_app_version().to_string(),
         lan_ip: detect_lan_ipv4(),
         embedded_port,
+        wan_info,
     }
+}
+
+async fn ensure_wan_port_internal(app: &AppHandle) -> upnp::WanPortInfo {
+    let state = app.state::<EmbeddedServerState>();
+    {
+        let lease_guard = state.upnp_lease.lock().await;
+        if let Some(ref existing) = *lease_guard {
+            return existing.info.clone();
+        }
+    }
+    let port = (*state.port.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(3000);
+    let Some(lan_ip) = detect_lan_ipv4() else {
+        let info = upnp::WanPortInfo {
+            status: "unavailable".to_string(),
+            external_ip: None,
+            external_port: None,
+            gateway: None,
+            message: "No active LAN interface detected.".to_string(),
+        };
+        *state.wan_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+        return info;
+    };
+
+    match upnp::open_wan_port(port, &lan_ip).await {
+        Ok(lease) => {
+            let info = lease.info.clone();
+            *state.upnp_lease.lock().await = Some(lease);
+            *state.wan_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+            let _ = app.emit("freesend://wan-status", &info);
+            info
+        }
+        Err(info) => {
+            *state.wan_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+            let _ = app.emit("freesend://wan-status", &info);
+            info
+        }
+    }
+}
+
+#[tauri::command]
+async fn ensure_wan_port(app: AppHandle) -> Result<upnp::WanPortInfo, String> {
+    Ok(ensure_wan_port_internal(&app).await)
 }
 
 #[tauri::command]
@@ -120,6 +168,7 @@ async fn start_desktop_receive(
     app: AppHandle,
     manager: State<'_, Arc<DesktopSessionManager>>,
     server_url: String,
+    candidate_urls: Option<Vec<String>>,
     code_or_url: String,
     out_dir: String,
     device_name: String,
@@ -131,6 +180,7 @@ async fn start_desktop_receive(
             app_clone.clone(),
             mgr,
             server_url,
+            candidate_urls.unwrap_or_default(),
             code_or_url,
             out_dir,
             device_name,
@@ -179,7 +229,7 @@ async fn install_update(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     updater::cleanup_old_binary();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(DesktopSessionManager::default()))
         .manage(EmbeddedServerState::default())
@@ -188,11 +238,16 @@ pub fn run() {
             if let Ok(info) = embedded_server::start_embedded_server(handle.clone()) {
                 let state = handle.state::<EmbeddedServerState>();
                 *state.port.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.port);
+                let wan_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = ensure_wan_port_internal(&wan_handle).await;
+                });
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
+            ensure_wan_port,
             inspect_local_paths,
             start_desktop_send,
             start_desktop_receive,
@@ -201,6 +256,16 @@ pub fn run() {
             check_for_updates,
             install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FreeSend desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building FreeSend desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<EmbeddedServerState>();
+            let lease = state.upnp_lease.try_lock().ok().and_then(|mut g| g.take());
+            if let Some(lease) = lease {
+                tauri::async_runtime::block_on(upnp::close_wan_port(&lease));
+            }
+        }
+    });
 }

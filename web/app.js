@@ -136,7 +136,7 @@ const els = {
 };
 
 const isTauriDesktop = Boolean(typeof window !== 'undefined' && window.__TAURI_INTERNALS__);
-let desktopInfo = { downloadsDir: '', deviceName: '', lanIp: null, embeddedPort: null, appVersion: '1.0.0' };
+let desktopInfo = { downloadsDir: '', deviceName: '', lanIp: null, embeddedPort: null, wanInfo: null, appVersion: '1.0.0' };
 
 function tauriInvoke(cmd, args = {}) {
   return window.__TAURI__.core.invoke(cmd, args);
@@ -163,9 +163,16 @@ function getShareWebOrigin() {
   try {
     const u = new URL(settings.signalUrl);
     const proto = u.protocol === 'wss:' ? 'https:' : 'http:';
-    if (isLoopbackHost(u.hostname) && desktopInfo.lanIp) {
-      const port = u.port || desktopInfo.embeddedPort || '3000';
-      return `${proto}//${desktopInfo.lanIp}:${port}/`;
+    if (isLoopbackHost(u.hostname)) {
+      const localPort = u.port || desktopInfo.embeddedPort || '3000';
+      const wan = desktopInfo.wanInfo;
+      if (wan?.status === 'open' && wan.externalIp && wan.externalPort) {
+        const lanSuffix = desktopInfo.lanIp ? `?lan=${encodeURIComponent(`${desktopInfo.lanIp}:${localPort}`)}` : '';
+        return `http://${wan.externalIp}:${wan.externalPort}/${lanSuffix}`;
+      }
+      if (desktopInfo.lanIp) {
+        return `${proto}//${desktopInfo.lanIp}:${localPort}/`;
+      }
     }
     return `${proto}//${u.host}/`;
   } catch {
@@ -179,9 +186,15 @@ function getShareSignalUrl() {
   if (!isTauriDesktop) return settings.signalUrl;
   try {
     const u = new URL(settings.signalUrl);
-    if (isLoopbackHost(u.hostname) && desktopInfo.lanIp) {
-      const port = u.port || desktopInfo.embeddedPort || '3000';
-      return `${u.protocol}//${desktopInfo.lanIp}:${port}/ws`;
+    if (isLoopbackHost(u.hostname)) {
+      const wan = desktopInfo.wanInfo;
+      if (wan?.status === 'open' && wan.externalIp && wan.externalPort) {
+        return `ws://${wan.externalIp}:${wan.externalPort}/ws`;
+      }
+      if (desktopInfo.lanIp) {
+        const port = u.port || desktopInfo.embeddedPort || '3000';
+        return `${u.protocol}//${desktopInfo.lanIp}:${port}/ws`;
+      }
     }
     return settings.signalUrl;
   } catch {
@@ -189,24 +202,30 @@ function getShareSignalUrl() {
   }
 }
 
-function resolveSignalUrlFromInput(rawInput, fallbackUrl) {
+function resolveSignalCandidatesFromInput(rawInput, fallbackUrl) {
   const trimmed = String(rawInput || '').trim();
+  const candidates = [];
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const u = new URL(trimmed);
       if (u.host && !u.username && !u.password) {
         const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
         const override = u.searchParams.get('signal');
-        if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
-          return override;
+        const lanParam = u.searchParams.get('lan');
+        if (lanParam && /^[a-zA-Z0-9.:-]+:\d{1,5}$/.test(lanParam)) {
+          candidates.push(`ws://${lanParam}/ws`);
         }
-        return `${wsProto}//${u.host}/ws`;
+        if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
+          candidates.push(override);
+        }
+        candidates.push(`${wsProto}//${u.host}/ws`);
+        return { primary: `${wsProto}//${u.host}/ws`, candidates };
       }
     } catch {
       // Fallback to configured signalUrl
     }
   }
-  return fallbackUrl;
+  return { primary: fallbackUrl, candidates: [fallbackUrl] };
 }
 
 function guessDeviceName() {
@@ -355,7 +374,12 @@ async function checkServerHealth() {
     const data = await res.json();
     els.serverStatusPill.classList.add('ok');
     els.serverStatusPill.classList.remove('err');
-    els.serverStatusText.textContent = `Relay Online • ${data.activeRooms} active • Unlimited`;
+    const wan = desktopInfo?.wanInfo;
+    if (isTauriDesktop && wan?.status === 'open' && wan.externalIp && wan.externalPort) {
+      els.serverStatusText.textContent = `Direct Ready • ${wan.externalIp}:${wan.externalPort}`;
+    } else {
+      els.serverStatusText.textContent = `Relay Online • ${data.activeRooms} active • Unlimited`;
+    }
   } catch {
     els.serverStatusPill.classList.add('err');
     els.serverStatusPill.classList.remove('ok');
@@ -844,6 +868,13 @@ els.startShareBtn.addEventListener('click', async () => {
   if (isTauriDesktop) {
     const nativePaths = [...new Set(selectedFiles.map((x) => x.nativePath).filter(Boolean))];
     try {
+      try {
+        const cur = new URL(settings.signalUrl);
+        if (isLoopbackHost(cur.hostname)) {
+          desktopInfo.wanInfo = await tauriInvoke('ensure_wan_port');
+        }
+      } catch {}
+
       const joinCode = await tauriInvoke('start_desktop_send', {
         serverUrl: settings.signalUrl,
         codeLength: codeLen,
@@ -864,7 +895,14 @@ els.startShareBtn.addEventListener('click', async () => {
       els.shareLinkInput.value = shareUrl;
       els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${getShareSignalUrl()}`;
       renderQrToCanvas(els.qrCanvas, shareUrl, { scale: 5, margin: 3, darkColor: '#1c1917', lightColor: '#fcfaf5' });
-      els.sendPeerStatus.textContent = 'Rust Engine ready — waiting for mobile/PC recipient...';
+      const wan = desktopInfo.wanInfo;
+      if (wan?.status === 'open' && wan.externalIp && wan.externalPort) {
+        els.sendPeerStatus.textContent = `Direct Internet Ready (UPnP ${wan.externalIp}:${wan.externalPort}) — waiting for recipient...`;
+      } else if (wan?.message) {
+        els.sendPeerStatus.textContent = `LAN Ready (${desktopInfo.lanIp || '127.0.0.1'}:${desktopInfo.embeddedPort || 3000}) — ${wan.message}`;
+      } else {
+        els.sendPeerStatus.textContent = 'Rust Engine ready — waiting for mobile/PC recipient...';
+      }
       activeSendRoom = { native: true, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
     } catch (err) {
       toast(`Desktop send failed: ${err}`);
@@ -1272,13 +1310,15 @@ async function connectReceiver(rawInput) {
   els.recvEmptyState.classList.remove('hidden');
   els.recvTextBox.classList.add('hidden');
 
-  const targetSignalUrl = resolveSignalUrlFromInput(rawInput, settings.signalUrl);
+  const resolvedSignal = resolveSignalCandidatesFromInput(rawInput, settings.signalUrl);
+  const targetSignalUrl = resolvedSignal.primary;
 
   if (isTauriDesktop) {
     activeRecv = { native: true, manifest: [], totalBytes: 0, link: { peerName: 'Sender', safetyCode: null } };
     try {
       await tauriInvoke('start_desktop_receive', {
         serverUrl: targetSignalUrl,
+        candidateUrls: resolvedSignal.candidates,
         codeOrUrl: joinCode,
         outDir: desktopInfo.downloadsDir || '.',
         deviceName: settings.deviceName,
@@ -1819,6 +1859,14 @@ async function initDesktopBridge() {
       els.deviceNameInput.value = settings.deviceName;
     }
     if (window.__TAURI__?.event?.listen) {
+      await window.__TAURI__.event.listen('freesend://wan-status', ({ payload }) => {
+        if (!payload) return;
+        desktopInfo.wanInfo = payload;
+        if (payload.status === 'open' && payload.externalIp && payload.externalPort && els.serverStatusText) {
+          els.serverStatusText.textContent = `Direct Ready • ${payload.externalIp}:${payload.externalPort}`;
+        }
+      });
+
       await window.__TAURI__.event.listen('freesend://update-event', ({ payload }) => {
         if (!payload) return;
         if (payload.kind === 'status' && payload.message) {

@@ -690,11 +690,15 @@ pub async fn run_desktop_receive(
     app: AppHandle,
     manager: Arc<DesktopSessionManager>,
     server_url: String,
+    candidate_urls: Vec<String>,
     code_or_url: String,
     default_out_dir: String,
     device_name: String,
 ) -> Result<(), String> {
     validate_ws_url(&server_url)?;
+    for extra in &candidate_urls {
+        validate_ws_url(extra)?;
+    }
     manager.cancel_active().await;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     *manager.active_cancel.lock().await = Some(cancel_tx);
@@ -702,17 +706,42 @@ pub async fn run_desktop_receive(
     let join_code = format_join_code(&code_or_url);
     let room_id = derive_room_id(&join_code)?;
 
-    let effective_url = if is_loopback_ws_url(&server_url) {
-        discover_lan_sender_ws_url(&room_id)
-            .await
-            .unwrap_or(server_url)
-    } else {
-        server_url
-    };
+    let mut urls_to_try: Vec<String> = Vec::new();
+    for u in candidate_urls {
+        if !urls_to_try.contains(&u) {
+            urls_to_try.push(u);
+        }
+    }
+    if urls_to_try.is_empty() && is_loopback_ws_url(&server_url) {
+        if let Some(found) = discover_lan_sender_ws_url(&room_id).await {
+            urls_to_try.push(found);
+        }
+    }
+    if !urls_to_try.contains(&server_url) {
+        urls_to_try.push(server_url.clone());
+    }
 
-    let (ws_stream, _) = connect_async(&effective_url).await.map_err(|e| {
+    let mut connected_ws = None;
+    let mut last_err = String::new();
+    for (idx, candidate) in urls_to_try.iter().enumerate() {
+        let timeout_ms = if idx + 1 < urls_to_try.len() { 1800 } else { 8000 };
+        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect_async(candidate)).await {
+            Ok(Ok((ws_stream, _))) => {
+                connected_ws = Some(ws_stream);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = format!("WebSocket connect failed ({candidate}): {e}");
+            }
+            Err(_) => {
+                last_err = format!("Timed out connecting to {candidate}");
+            }
+        }
+    }
+
+    let ws_stream = connected_ws.ok_or_else(|| {
         format!(
-            "WebSocket connect failed ({effective_url}): {e}. If on different Wi-Fi/networks, enter a shared wss:// Relay URL in Settings on both PCs."
+            "{last_err}. Check that the sender's FreeSend app is open, port forwarding/UPnP & Windows Firewall allow inbound traffic, or use a shared relay URL."
         )
     })?;
     let (mut ws_write, mut ws_read) = ws_stream.split();
