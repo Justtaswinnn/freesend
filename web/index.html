@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>FreeSend — Free Unlimited P2P File Transfer (No 1GB Limit)</title>
+  <title>FreeSend — Free Unlimited E2EE P2P File Transfer</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -18,8 +18,11 @@
           </svg>
         </div>
         <div>
-          <div class="brand-title">FreeSend <span class="badge-free">NO 1GB LIMIT</span></div>
-          <div class="brand-sub">Direct P2P + E2EE Unlimited Relay • SHA-256 Verified • Free Forever</div>
+          <div class="brand-title">
+            FreeSend
+            <span class="badge-free">NO 1GB LIMIT</span>
+          </div>
+          <div class="brand-sub">Direct Peer-to-Peer &amp; Encrypted Relay • Zero Cloud Storage • Free Forever</div>
         </div>
       </div>
 
@@ -28,15 +31,34 @@
           <span class="dot"></span>
           <span id="serverStatusText">Checking relay...</span>
         </div>
-        <button id="settingsBtn" class="btn btn-ghost btn-sm" type="button">Relay Settings</button>
+        <a class="btn btn-ghost btn-sm nav-link-btn" href="https://github.com/Justtaswinnn/freesend/releases" target="_blank" rel="noopener noreferrer">PC App</a>
+        <button id="settingsBtn" class="btn btn-secondary btn-sm" type="button">Relay Settings</button>
       </div>
     </header>
+
+    <section class="spec-strip" aria-label="Key capabilities">
+      <div class="spec-item">
+        <span class="spec-kicker">01 / CAPACITY</span>
+        <strong>Unlimited File Sizes</strong>
+        <span>Stream 10 GB+ files directly to disk with constant ~2 MB RAM.</span>
+      </div>
+      <div class="spec-item">
+        <span class="spec-kicker">02 / PRIVACY</span>
+        <strong>End-to-End Encrypted</strong>
+        <span>ECDH P-256 + PSK-bound HKDF + AES-256-GCM &amp; SHA-256 check.</span>
+      </div>
+      <div class="spec-item">
+        <span class="spec-kicker">03 / ANY DEVICE</span>
+        <strong>PC App + Mobile Link</strong>
+        <span>Send from Windows/CLI and receive on any phone via QR or link.</span>
+      </div>
+    </section>
 
     <div id="settingsDrawer" class="card settings-drawer hidden">
       <div class="settings-row">
         <div>
           <label for="signalUrlInput" class="field-label">Signaling &amp; Unlimited Relay WebSocket URL</label>
-          <p class="hint">Defaults to this host (<code>/ws</code>). Override to point at any self-hosted FreeSend server.</p>
+          <p class="hint">Defaults to this host (<code>/ws</code>). Override to point at your deployed FreeSend server (<code>wss://...</code>).</p>
         </div>
         <div class="settings-controls">
           <input id="signalUrlInput" type="text" class="input" placeholder="wss://your-host/ws" />
@@ -58,7 +80,10 @@
         <div class="grid-two">
           <div class="card">
             <div class="card-header">
-              <h2>1. Choose Files, Folder, or Text</h2>
+              <div class="card-title-group">
+                <span class="step-tag">STEP 01</span>
+                <h2>Choose Files, Folder, or Text</h2>
+              </div>
               <span class="pill pill-accent">Unlimited Size</span>
             </div>
 
@@ -70,7 +95,7 @@
                 </svg>
               </div>
               <p class="drop-title">Drag &amp; drop files or folders here</p>
-              <p class="drop-sub">Streamed individually preserving folder structure — zero RAM buildup even for 50GB+ files</p>
+              <p class="drop-sub">Streamed individually preserving folder hierarchy — zero full-file RAM buffering</p>
               <div class="drop-buttons">
                 <button id="pickFilesBtn" class="btn btn-primary" type="button">Select Files</button>
                 <button id="pickFolderBtn" class="btn btn-secondary" type="button">Select Folder</button>
@@ -89,14 +114,14 @@
 
             <div class="field-group">
               <label for="sendTextInput" class="field-label">Optional Encrypted Text / Note</label>
-              <textarea id="sendTextInput" class="textarea" rows="3" placeholder="Paste a message, link, or secret note to send E2EE..."></textarea>
+              <textarea id="sendTextInput" class="textarea" rows="3" placeholder="Paste a message, link, or secret note to deliver E2EE..."></textarea>
             </div>
 
             <div class="options-stack">
               <div class="options-row">
                 <label class="checkbox-label">
                   <input id="multiRecipientCheckbox" type="checkbox" />
-                  <span>Multi-Recipient Broadcast (allow up to 25 people to download)</span>
+                  <span>Multi-Recipient Broadcast (up to 25 peers)</span>
                 </label>
                 <select id="codeLengthSelect" class="select">
                   <option value="8" selected>8-char Join Code</option>
@@ -117,16 +142,19 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>2. Share Code, Link, or QR</h2>
+              <div class="card-title-group">
+                <span class="step-tag">STEP 02</span>
+                <h2>Share Code, Link, or QR</h2>
+              </div>
               <span id="sendRoomModeBadge" class="pill hidden">1-to-1 Private</span>
             </div>
 
             <div id="sendIdleState" class="empty-state">
-              <p>Select files or type a message on the left, then click <strong>Generate Join Code &amp; Link</strong>.</p>
+              <div class="empty-callout">Select files or enter a note on the left, then generate an ephemeral encrypted session.</div>
               <ul class="feature-bullets">
-                <li><strong>No 1GB Limit:</strong> Unlimited size on both WebRTC P2P and E2EE Relay fallback.</li>
-                <li><strong>Resume &amp; SHA-256:</strong> Interrupted transfers resume from the exact byte offset and verify SHA-256.</li>
-                <li><strong>Web ↔ CLI:</strong> Interoperates directly with <code>freesend receive &lt;code&gt;</code>.</li>
+                <li><strong>No 1 GB Limit:</strong> Unlimited size over direct WebRTC P2P or E2EE relay fallback.</li>
+                <li><strong>Resume &amp; SHA-256:</strong> Interrupted transfers resume from the exact byte offset and verify full-file SHA-256.</li>
+                <li><strong>Cross-Platform:</strong> Interoperates seamlessly between PC Desktop App, Mobile Web Links, and CLI.</li>
               </ul>
             </div>
 
@@ -165,7 +193,10 @@
         <div class="grid-two">
           <div class="card">
             <div class="card-header">
-              <h2>1. Enter Join Code or Link</h2>
+              <div class="card-title-group">
+                <span class="step-tag">STEP 01</span>
+                <h2>Enter Join Code or Link</h2>
+              </div>
               <span id="diskCapabilityBadge" class="pill pill-accent">Checking stream API...</span>
             </div>
 
@@ -212,12 +243,15 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>2. Incoming Files &amp; Disk Stream</h2>
+              <div class="card-title-group">
+                <span class="step-tag">STEP 02</span>
+                <h2>Incoming Files &amp; Disk Stream</h2>
+              </div>
               <span id="recvStatusPill" class="pill">Idle</span>
             </div>
 
             <div id="recvEmptyState" class="empty-state">
-              <p>Enter a sender's join code or open a share link to establish an end-to-end encrypted tunnel.</p>
+              <div class="empty-callout">Enter a sender's join code or open a share link to establish a verified E2EE tunnel.</div>
               <p class="hint" id="diskStreamHint"></p>
             </div>
 
@@ -258,7 +292,10 @@
         <div class="grid-two">
           <div class="card">
             <div class="card-header">
-              <h2>Trusted Paired Devices</h2>
+              <div class="card-title-group">
+                <span class="step-tag">TRUST</span>
+                <h2>Trusted Paired Devices</h2>
+              </div>
               <button id="clearTrustedBtn" class="btn btn-ghost btn-xs" type="button">Clear All</button>
             </div>
             <p class="hint">Devices you mark as trusted are stored locally in your browser so you can verify their safety code.</p>
@@ -267,7 +304,10 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>Local Transfer History</h2>
+              <div class="card-title-group">
+                <span class="step-tag">LOG</span>
+                <h2>Local Transfer History</h2>
+              </div>
               <button id="clearHistoryBtn" class="btn btn-ghost btn-xs" type="button">Clear History</button>
             </div>
             <p class="hint">Stored strictly on your device (never uploaded anywhere).</p>
@@ -276,6 +316,11 @@
         </div>
       </section>
     </main>
+
+    <footer class="app-footer">
+      <span>FreeSend • Zero cloud storage, ephemeral SHA-256 room rendezvous, AES-256-GCM end-to-end encryption.</span>
+      <a href="https://github.com/Justtaswinnn/freesend" target="_blank" rel="noopener noreferrer">github.com/Justtaswinnn/freesend</a>
+    </footer>
 
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
   </div>

@@ -1,0 +1,56 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test
+
+  test-and-release-desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Prepare frontend bundle & run Rust tests
+        run: |
+          node desktop/prepare-dist.mjs
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build and publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: "FreeSend ${{ github.ref_name }}"
+          releaseBody: |
+            ## FreeSend ${{ github.ref_name }}
+
+            Free, unlimited, end-to-end encrypted P2P file & text transfer (no 1 GB cap).
+
+            ### Downloads
+            - **Windows (`.exe` / `.msi`):** Install or run the desktop app directly, then connect to your hosted FreeSend server or local `node server/server.js` to send multi-GB files to any mobile browser via QR code or link.
+          releaseDraft: false
+          prerelease: false
