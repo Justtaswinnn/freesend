@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use walkdir::WalkDir;
@@ -144,8 +144,13 @@ fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, 
 }
 
 fn validate_ws_url(url_str: &str) -> Result<(), String> {
-    if !url_str.starts_with("ws://") && !url_str.starts_with("wss://") {
+    let parsed = url::Url::parse(url_str).map_err(|_| "Invalid Server URL".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "ws" && scheme != "wss" {
         return Err("Server URL must start with ws:// or wss://".to_string());
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Invalid WebSocket host or embedded credentials".to_string());
     }
     Ok(())
 }
@@ -256,9 +261,11 @@ pub async fn run_desktop_send(
     let room_id = derive_room_id(&join_code)?;
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
 
-    let (ws_stream, _) = connect_async(&server_url)
-        .await
-        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    let (ws_stream, _) = connect_async(&server_url).await.map_err(|e| {
+        format!(
+            "WebSocket connect failed ({server_url}): {e}. Ensure the FreeSend server/app is running and reachable on the network."
+        )
+    })?;
     let (ws_write_raw, mut ws_read) = ws_stream.split();
     let (ws_tx, mut ws_rx) = mpsc::channel::<Message>(64);
 
@@ -639,6 +646,46 @@ struct OpenReceiveWriter {
     hasher: Sha256,
 }
 
+fn is_loopback_ws_url(url_str: &str) -> bool {
+    url::Url::parse(url_str)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false)
+}
+
+async fn discover_lan_sender_ws_url(room_id: &str) -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    sock.set_broadcast(true).ok()?;
+    let query = format!("FREESEND_FIND:{room_id}");
+    let target = ("255.255.255.255", crate::embedded_server::LAN_DISCOVERY_PORT);
+    let _ = sock.send_to(query.as_bytes(), target).await;
+
+    let mut buf = [0u8; 128];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let Ok(Ok((n, peer_addr))) = tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await else {
+            return None;
+        };
+        let Ok(msg) = std::str::from_utf8(&buf[..n]) else {
+            continue;
+        };
+        if let Some(port_str) = msg.trim().strip_prefix("FREESEND_HERE:") {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if port > 0 {
+                    return Some(format!("ws://{}:{port}/ws", peer_addr.ip()));
+                }
+            }
+        }
+    }
+}
+
 pub async fn run_desktop_receive(
     app: AppHandle,
     manager: Arc<DesktopSessionManager>,
@@ -655,9 +702,19 @@ pub async fn run_desktop_receive(
     let join_code = format_join_code(&code_or_url);
     let room_id = derive_room_id(&join_code)?;
 
-    let (ws_stream, _) = connect_async(&server_url)
-        .await
-        .map_err(|e| format!("WebSocket connect failed: {e}"))?;
+    let effective_url = if is_loopback_ws_url(&server_url) {
+        discover_lan_sender_ws_url(&room_id)
+            .await
+            .unwrap_or(server_url)
+    } else {
+        server_url
+    };
+
+    let (ws_stream, _) = connect_async(&effective_url).await.map_err(|e| {
+        format!(
+            "WebSocket connect failed ({effective_url}): {e}. If on different Wi-Fi/networks, enter a shared wss:// Relay URL in Settings on both PCs."
+        )
+    })?;
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
     let join_msg = serde_json::json!({
@@ -987,6 +1044,10 @@ mod tests {
 
         assert!(validate_ws_url("wss://example.com/ws").is_ok());
         assert!(validate_ws_url("ws://127.0.0.1:3000/ws").is_ok());
+        assert!(validate_ws_url("ws://192.168.1.42:3000/ws").is_ok());
+        assert!(validate_ws_url("ws://user:pass@192.168.1.42:3000/ws").is_err());
         assert!(validate_ws_url("javascript:alert(1)").is_err());
+        assert!(is_loopback_ws_url("ws://127.0.0.1:3000/ws"));
+        assert!(!is_loopback_ws_url("ws://192.168.1.42:3000/ws"));
     }
 }

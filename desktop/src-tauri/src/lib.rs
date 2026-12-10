@@ -1,17 +1,40 @@
 mod crypto;
+mod embedded_server;
 mod protocol;
 mod transfer;
 mod updater;
 
-use std::sync::Arc;
+use std::net::UdpSocket;
+use std::sync::{Arc, Mutex};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::protocol::generate_join_code;
 use crate::transfer::{
     collect_local_files, run_desktop_receive, run_desktop_send, DesktopSessionManager,
     LocalFileEntry,
 };
+
+#[derive(Default)]
+struct EmbeddedServerState {
+    port: Mutex<Option<u16>>,
+}
+
+fn detect_lan_ipv4() -> Option<String> {
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip();
+                    if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,10 +43,12 @@ struct PlatformInfo {
     downloads_dir: String,
     device_name: String,
     app_version: String,
+    lan_ip: Option<String>,
+    embedded_port: Option<u16>,
 }
 
 #[tauri::command]
-fn get_platform_info() -> PlatformInfo {
+fn get_platform_info(server_state: State<'_, EmbeddedServerState>) -> PlatformInfo {
     let downloads = dirs::download_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
         .to_string_lossy()
@@ -31,11 +56,14 @@ fn get_platform_info() -> PlatformInfo {
     let device_name = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "FreeSend PC".to_string());
+    let embedded_port = *server_state.port.lock().unwrap_or_else(|e| e.into_inner());
     PlatformInfo {
         is_desktop: true,
         downloads_dir: downloads,
         device_name,
         app_version: updater::current_app_version().to_string(),
+        lan_ip: detect_lan_ipv4(),
+        embedded_port,
     }
 }
 
@@ -154,6 +182,15 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(DesktopSessionManager::default()))
+        .manage(EmbeddedServerState::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            if let Ok(info) = embedded_server::start_embedded_server(handle.clone()) {
+                let state = handle.state::<EmbeddedServerState>();
+                *state.port.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.port);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             inspect_local_paths,

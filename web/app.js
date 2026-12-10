@@ -136,17 +136,24 @@ const els = {
 };
 
 const isTauriDesktop = Boolean(typeof window !== 'undefined' && window.__TAURI_INTERNALS__);
-let desktopInfo = { downloadsDir: '', deviceName: '' };
+let desktopInfo = { downloadsDir: '', deviceName: '', lanIp: null, embeddedPort: null, appVersion: '1.0.0' };
 
 function tauriInvoke(cmd, args = {}) {
   return window.__TAURI__.core.invoke(cmd, args);
+}
+
+function isLoopbackHost(hostname) {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
 }
 
 function getDefaultSignalUrl() {
   const params = new URLSearchParams(location.search);
   const override = params.get('signal');
   if (override) return override;
-  if (isTauriDesktop) return 'ws://127.0.0.1:3000/ws';
+  if (isTauriDesktop) {
+    const port = desktopInfo.embeddedPort || 3000;
+    return `ws://127.0.0.1:${port}/ws`;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${location.host}/ws`;
 }
@@ -156,10 +163,50 @@ function getShareWebOrigin() {
   try {
     const u = new URL(settings.signalUrl);
     const proto = u.protocol === 'wss:' ? 'https:' : 'http:';
+    if (isLoopbackHost(u.hostname) && desktopInfo.lanIp) {
+      const port = u.port || desktopInfo.embeddedPort || '3000';
+      return `${proto}//${desktopInfo.lanIp}:${port}/`;
+    }
     return `${proto}//${u.host}/`;
   } catch {
-    return 'http://127.0.0.1:3000/';
+    const host = desktopInfo.lanIp || '127.0.0.1';
+    const port = desktopInfo.embeddedPort || 3000;
+    return `http://${host}:${port}/`;
   }
+}
+
+function getShareSignalUrl() {
+  if (!isTauriDesktop) return settings.signalUrl;
+  try {
+    const u = new URL(settings.signalUrl);
+    if (isLoopbackHost(u.hostname) && desktopInfo.lanIp) {
+      const port = u.port || desktopInfo.embeddedPort || '3000';
+      return `${u.protocol}//${desktopInfo.lanIp}:${port}/ws`;
+    }
+    return settings.signalUrl;
+  } catch {
+    return settings.signalUrl;
+  }
+}
+
+function resolveSignalUrlFromInput(rawInput, fallbackUrl) {
+  const trimmed = String(rawInput || '').trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      if (u.host && !u.username && !u.password) {
+        const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        const override = u.searchParams.get('signal');
+        if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
+          return override;
+        }
+        return `${wsProto}//${u.host}/ws`;
+      }
+    } catch {
+      // Fallback to configured signalUrl
+    }
+  }
+  return fallbackUrl;
 }
 
 function guessDeviceName() {
@@ -293,7 +340,16 @@ function updateDiskCapabilityBadge() {
 
 async function checkServerHealth() {
   try {
-    const healthUrl = isTauriDesktop ? `${getShareWebOrigin().replace(/\/$/, '')}/health` : '/health';
+    let healthUrl = '/health';
+    if (isTauriDesktop) {
+      try {
+        const u = new URL(settings.signalUrl);
+        const proto = u.protocol === 'wss:' ? 'https:' : 'http:';
+        healthUrl = `${proto}//${u.host}/health`;
+      } catch {
+        healthUrl = `http://127.0.0.1:${desktopInfo.embeddedPort || 3000}/health`;
+      }
+    }
     const res = await fetch(healthUrl, { cache: 'no-store' });
     if (!res.ok) throw new Error('bad status');
     const data = await res.json();
@@ -806,7 +862,7 @@ els.startShareBtn.addEventListener('click', async () => {
       els.sendRoomModeBadge.className = multiRecipient ? 'pill pill-accent' : 'pill pill-success';
       els.shareCodeDisplay.textContent = joinCode;
       els.shareLinkInput.value = shareUrl;
-      els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${settings.signalUrl}`;
+      els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${getShareSignalUrl()}`;
       renderQrToCanvas(els.qrCanvas, shareUrl, { scale: 5, margin: 3, darkColor: '#1c1917', lightColor: '#fcfaf5' });
       els.sendPeerStatus.textContent = 'Rust Engine ready — waiting for mobile/PC recipient...';
       activeSendRoom = { native: true, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
@@ -1216,11 +1272,13 @@ async function connectReceiver(rawInput) {
   els.recvEmptyState.classList.remove('hidden');
   els.recvTextBox.classList.add('hidden');
 
+  const targetSignalUrl = resolveSignalUrlFromInput(rawInput, settings.signalUrl);
+
   if (isTauriDesktop) {
     activeRecv = { native: true, manifest: [], totalBytes: 0, link: { peerName: 'Sender', safetyCode: null } };
     try {
       await tauriInvoke('start_desktop_receive', {
-        serverUrl: settings.signalUrl,
+        serverUrl: targetSignalUrl,
         codeOrUrl: joinCode,
         outDir: desktopInfo.downloadsDir || '.',
         deviceName: settings.deviceName,
@@ -1234,7 +1292,7 @@ async function connectReceiver(rawInput) {
 
   const roomId = await deriveRoomId(joinCode);
   const localKeys = await createEphemeralKeyPair();
-  const ws = new WebSocket(settings.signalUrl);
+  const ws = new WebSocket(targetSignalUrl);
   ws.binaryType = 'arraybuffer';
 
   const state = {
@@ -1459,7 +1517,7 @@ async function connectReceiver(rawInput) {
   };
 
   ws.onerror = () => {
-    toast('Failed to connect to signaling/relay server');
+    toast(`WebSocket error connecting to ${targetSignalUrl}`);
     stopReceiving('Connection failed');
   };
 }
@@ -1737,6 +1795,20 @@ async function initDesktopBridge() {
   if (!isTauriDesktop) return;
   try {
     desktopInfo = await tauriInvoke('get_platform_info');
+    if (desktopInfo.embeddedPort) {
+      try {
+        const cur = new URL(settings.signalUrl);
+        if (isLoopbackHost(cur.hostname)) {
+          settings.signalUrl = `ws://127.0.0.1:${desktopInfo.embeddedPort}/ws`;
+          els.signalUrlInput.value = settings.signalUrl;
+          checkServerHealth();
+        }
+      } catch {
+        settings.signalUrl = `ws://127.0.0.1:${desktopInfo.embeddedPort}/ws`;
+        els.signalUrlInput.value = settings.signalUrl;
+        checkServerHealth();
+      }
+    }
     if (els.pcAppLink) els.pcAppLink.classList.add('hidden');
     if (els.checkUpdatesBtn) {
       els.checkUpdatesBtn.classList.remove('hidden');
