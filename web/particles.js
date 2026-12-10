@@ -9,13 +9,17 @@ if (canvas) {
   const ctx = canvas.getContext('2d');
   const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 
-  const PALETTE = [
+  let activePalette = [
     'rgba(29, 78, 216, 0.42)',  // Cobalt ink
     'rgba(21, 128, 61, 0.36)',  // Sage stamp ink
     'rgba(180, 83, 9, 0.34)',   // Warm terracotta
     'rgba(87, 83, 78, 0.28)',   // Graphite
     'rgba(28, 25, 23, 0.24)',   // Deep charcoal
   ];
+
+  let particlesEnabled = true;
+  let particleStyle = 'dashes';
+  let densityFactor = 1.0;
 
   let width = 0;
   let height = 0;
@@ -48,7 +52,8 @@ if (canvas) {
       this.angle = Math.random() * Math.PI * 2;
       this.spin = (Math.random() - 0.5) * 0.015;
       this.phase = Math.random() * Math.PI * 2;
-      this.color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+      this.colorIndex = Math.floor(Math.random() * activePalette.length);
+      this.color = activePalette[this.colorIndex];
     }
 
     update(dtScale) {
@@ -108,9 +113,28 @@ if (canvas) {
     }
 
     draw() {
-      ctx.fillStyle = this.color;
-      ctx.strokeStyle = this.color;
-      if (this.isDash) {
+      const color = activePalette[this.colorIndex % activePalette.length] || this.color;
+      ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+      if (particleStyle === 'orbs') {
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size * 1.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (particleStyle === 'sparks') {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.angle);
+        ctx.lineWidth = Math.max(1.1, this.size * 0.45);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-this.dashLen * 0.72, 0);
+        ctx.lineTo(this.dashLen * 0.72, 0);
+        ctx.stroke();
+        ctx.restore();
+      } else if (this.isDash) {
         ctx.save();
         ctx.translate(this.x, this.y);
         ctx.rotate(this.angle);
@@ -143,7 +167,8 @@ if (canvas) {
 
   function buildParticles() {
     const area = width * height;
-    const count = Math.max(36, Math.min(135, Math.floor(area / 11500)));
+    const baseCount = Math.max(36, Math.min(135, Math.floor(area / 11500)));
+    const count = Math.max(16, Math.min(220, Math.round(baseCount * densityFactor)));
     particles = [];
     for (let i = 0; i < count; i++) {
       particles.push(new Particle(Math.random() * width, Math.random() * height));
@@ -177,6 +202,10 @@ if (canvas) {
 
   function start() {
     stop();
+    if (!particlesEnabled) {
+      ctx.clearRect(0, 0, width, height);
+      return;
+    }
     if (reducedMotionQuery.matches) {
       drawStatic();
       return;
@@ -222,6 +251,30 @@ if (canvas) {
 
   window.addEventListener('freesend:transfer-pulse', (e) => {
     transferBoost = Boolean(e.detail?.active);
+  });
+
+  window.addEventListener('freesend:theme-change', (e) => {
+    const d = e.detail || {};
+    let rebuild = false;
+    if (Array.isArray(d.palette) && d.palette.length > 0) {
+      activePalette = d.palette;
+      for (const p of particles) {
+        p.color = activePalette[p.colorIndex % activePalette.length];
+      }
+    }
+    if (d.style && ['dashes', 'orbs', 'sparks'].includes(d.style)) {
+      particleStyle = d.style;
+    }
+    const nextDensity = d.density === 'low' ? 0.55 : d.density === 'rich' ? 1.6 : 1.0;
+    if (nextDensity !== densityFactor) {
+      densityFactor = nextDensity;
+      rebuild = true;
+    }
+    if (typeof d.enabled === 'boolean') {
+      particlesEnabled = d.enabled;
+    }
+    if (rebuild) buildParticles();
+    start();
   });
 
   resize();

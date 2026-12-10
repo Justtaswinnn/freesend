@@ -34,6 +34,7 @@
         </div>
         <a id="pcAppLink" class="btn btn-ghost btn-sm nav-link-btn" href="https://github.com/Justtaswinnn/freesend/releases" target="_blank" rel="noopener noreferrer">PC App</a>
         <button id="checkUpdatesBtn" class="btn btn-secondary btn-sm hidden" type="button">Check Updates</button>
+        <button id="themeQuickBtn" class="btn btn-secondary btn-sm" type="button">Themes</button>
         <button id="settingsBtn" class="btn btn-secondary btn-sm" type="button">Relay Settings</button>
       </div>
     </header>
@@ -94,6 +95,7 @@
       <button class="tab active" data-tab="send" role="tab" aria-selected="true">Send Files &amp; Text</button>
       <button class="tab" data-tab="receive" role="tab" aria-selected="false">Receive</button>
       <button class="tab" data-tab="paired" role="tab" aria-selected="false">Paired &amp; History</button>
+      <button class="tab" data-tab="themes" role="tab" aria-selected="false">Themes &amp; Look</button>
     </nav>
 
     <main>
@@ -334,6 +336,167 @@
             </div>
             <p class="hint">Stored strictly on your device (never uploaded anywhere).</p>
             <ul id="historyList" class="file-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- THEMES & CUSTOMIZATION PANEL -->
+      <section id="tab-themes" class="panel hidden">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="step-tag">APPEARANCE</span>
+                <h2>Theme Presets</h2>
+              </div>
+              <button id="resetThemeBtn" class="btn btn-ghost btn-xs" type="button">Reset Default</button>
+            </div>
+            <p class="hint">Pick an instant visual studio preset — updates surface ink, paper texture, typography, and interactive particles together.</p>
+
+            <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="Theme presets">
+              <button type="button" class="theme-card active" data-theme-preset="paper">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-paper-bg"></span>
+                  <span class="swatch-dot swatch-paper-ink"></span>
+                  <span class="swatch-dot swatch-paper-accent"></span>
+                </span>
+                <strong>Warm Paper</strong>
+                <span class="theme-card-sub">Archival cream &amp; cobalt ink</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="obsidian">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-obsidian-bg"></span>
+                  <span class="swatch-dot swatch-obsidian-ink"></span>
+                  <span class="swatch-dot swatch-obsidian-accent"></span>
+                </span>
+                <strong>Midnight Obsidian</strong>
+                <span class="theme-card-sub">Sleek dark slate &amp; sky pulse</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="blueprint">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-blueprint-bg"></span>
+                  <span class="swatch-dot swatch-blueprint-ink"></span>
+                  <span class="swatch-dot swatch-blueprint-accent"></span>
+                </span>
+                <strong>Blueprint Studio</strong>
+                <span class="theme-card-sub">Engineering grid &amp; cyan lines</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="sage">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-sage-bg"></span>
+                  <span class="swatch-dot swatch-sage-ink"></span>
+                  <span class="swatch-dot swatch-sage-accent"></span>
+                </span>
+                <strong>Forest Sage</strong>
+                <span class="theme-card-sub">Calm botanical parchment</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="sunset">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-sunset-bg"></span>
+                  <span class="swatch-dot swatch-sunset-ink"></span>
+                  <span class="swatch-dot swatch-sunset-accent"></span>
+                </span>
+                <strong>Sunset Ember</strong>
+                <span class="theme-card-sub">Espresso studio &amp; coral glow</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="mono">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-mono-bg"></span>
+                  <span class="swatch-dot swatch-mono-ink"></span>
+                  <span class="swatch-dot swatch-mono-accent"></span>
+                </span>
+                <strong>Monochrome Ink</strong>
+                <span class="theme-card-sub">High-contrast Swiss minimal</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title-group">
+                <span class="step-tag">CUSTOMIZE</span>
+                <h2>Colors, Surface &amp; Particles</h2>
+              </div>
+              <span id="activeThemePill" class="pill pill-accent">Warm Paper</span>
+            </div>
+
+            <div class="customizer-stack">
+              <div class="custom-control-group">
+                <label class="field-label" for="customAccentPicker">Accent Color</label>
+                <div class="accent-picker-row">
+                  <input id="customAccentPicker" class="color-picker-input" type="color" value="#1d4ed8" aria-label="Pick custom accent color" />
+                  <div class="accent-quick-swatches">
+                    <button type="button" class="accent-chip accent-chip-cobalt" data-accent-color="#1d4ed8" title="Cobalt"></button>
+                    <button type="button" class="accent-chip accent-chip-emerald" data-accent-color="#059669" title="Emerald"></button>
+                    <button type="button" class="accent-chip accent-chip-violet" data-accent-color="#7c3aed" title="Violet"></button>
+                    <button type="button" class="accent-chip accent-chip-coral" data-accent-color="#e11d48" title="Coral"></button>
+                    <button type="button" class="accent-chip accent-chip-amber" data-accent-color="#d97706" title="Amber"></button>
+                    <button type="button" class="accent-chip accent-chip-cyan" data-accent-color="#0891b2" title="Cyan"></button>
+                  </div>
+                  <button id="clearCustomAccentBtn" class="btn btn-ghost btn-xs" type="button">Preset Color</button>
+                </div>
+              </div>
+
+              <div class="custom-grid-two">
+                <div>
+                  <label class="field-label" for="themePatternSelect">Background Texture</label>
+                  <select id="themePatternSelect" class="select">
+                    <option value="dots">Dotted Paper</option>
+                    <option value="grid">Blueprint Grid</option>
+                    <option value="clean">Clean Solid</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="themeFontSelect">Heading Typography</label>
+                  <select id="themeFontSelect" class="select">
+                    <option value="editorial">Editorial Serif</option>
+                    <option value="modern">Modern Sans</option>
+                    <option value="mono">Technical Mono</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="custom-grid-two">
+                <div>
+                  <label class="field-label" for="themeReliefSelect">Surface Style</label>
+                  <select id="themeReliefSelect" class="select">
+                    <option value="paper">Crisp Stamp Shadow</option>
+                    <option value="soft">Soft Glass Elevation</option>
+                    <option value="flat">Clean Minimal Border</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="particleStyleSelect">Particle Motif</label>
+                  <select id="particleStyleSelect" class="select">
+                    <option value="dashes">Antigravity Dashes &amp; Dots</option>
+                    <option value="orbs">Floating Soft Orbs</option>
+                    <option value="sparks">Fine Ink Sparks</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="custom-grid-two">
+                <div>
+                  <label class="field-label" for="particleDensitySelect">Particle Density</label>
+                  <select id="particleDensitySelect" class="select">
+                    <option value="low">Subtle (Low)</option>
+                    <option value="balanced">Balanced (Default)</option>
+                    <option value="rich">Lush (High)</option>
+                  </select>
+                </div>
+                <div class="particle-toggle-cell">
+                  <label class="checkbox-label">
+                    <input id="particlesEnabledCheckbox" type="checkbox" checked />
+                    <span>Interactive Cursor Particles</span>
+                  </label>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

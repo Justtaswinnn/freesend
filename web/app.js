@@ -32,6 +32,7 @@ const ICE_SERVERS = [
 const STORAGE_TRUSTED_KEY = 'freesend_trusted_devices_v1';
 const STORAGE_HISTORY_KEY = 'freesend_transfer_history_v1';
 const STORAGE_SETTINGS_KEY = 'freesend_settings_v1';
+const STORAGE_THEME_KEY = 'freesend_theme_v1';
 
 const $ = (id) => document.getElementById(id);
 
@@ -40,6 +41,7 @@ const els = {
   serverStatusText: $('serverStatusText'),
   pcAppLink: $('pcAppLink'),
   checkUpdatesBtn: $('checkUpdatesBtn'),
+  themeQuickBtn: $('themeQuickBtn'),
   settingsBtn: $('settingsBtn'),
   settingsDrawer: $('settingsDrawer'),
   signalUrlInput: $('signalUrlInput'),
@@ -60,6 +62,7 @@ const els = {
     send: $('tab-send'),
     receive: $('tab-receive'),
     paired: $('tab-paired'),
+    themes: $('tab-themes'),
   },
 
   // Send
@@ -132,6 +135,18 @@ const els = {
   clearTrustedBtn: $('clearTrustedBtn'),
   historyList: $('historyList'),
   clearHistoryBtn: $('clearHistoryBtn'),
+  resetThemeBtn: $('resetThemeBtn'),
+  activeThemePill: $('activeThemePill'),
+  themePresetCards: document.querySelectorAll('[data-theme-preset]'),
+  customAccentPicker: $('customAccentPicker'),
+  accentChips: document.querySelectorAll('[data-accent-color]'),
+  clearCustomAccentBtn: $('clearCustomAccentBtn'),
+  themePatternSelect: $('themePatternSelect'),
+  themeFontSelect: $('themeFontSelect'),
+  themeReliefSelect: $('themeReliefSelect'),
+  particleStyleSelect: $('particleStyleSelect'),
+  particleDensitySelect: $('particleDensitySelect'),
+  particlesEnabledCheckbox: $('particlesEnabledCheckbox'),
   toastContainer: $('toastContainer'),
 };
 
@@ -2007,6 +2022,386 @@ initDesktopBridge().then(() => {
     setTimeout(() => checkForDesktopUpdates({ silent: true }), 1800);
   }
 });
+
+// ---------- Themes & Customization Studio ----------
+const THEME_PRESETS = Object.freeze({
+  paper: {
+    label: 'Warm Paper',
+    pattern: 'dots',
+    font: 'editorial',
+    relief: 'paper',
+    vars: {
+      '--bg': '#f3ede2',
+      '--bg-dot': 'rgba(28, 25, 23, 0.085)',
+      '--bg-glow': 'rgba(255, 253, 248, 0.72)',
+      '--surface': '#fcfaf5',
+      '--card-bg': 'rgba(252, 250, 245, 0.92)',
+      '--surface-2': '#f4efe4',
+      '--input-bg': '#fffefb',
+      '--border': '#d6cfc0',
+      '--ink': '#1c1917',
+      '--ink-hover': '#292524',
+      '--ink-inverse': '#fcfaf5',
+      '--muted': '#57534e',
+      '--accent': '#1d4ed8',
+      '--accent-soft': '#e8effd',
+      '--success': '#15803d',
+      '--success-soft': '#e9f7ee',
+      '--warn': '#b45309',
+      '--danger': '#b91c1c',
+      '--danger-soft': '#fdecec',
+      '--danger-hover': '#fbd5d5',
+    },
+    particles: [
+      'rgba(29, 78, 216, 0.42)',
+      'rgba(21, 128, 61, 0.36)',
+      'rgba(180, 83, 9, 0.34)',
+      'rgba(87, 83, 78, 0.28)',
+      'rgba(28, 25, 23, 0.24)',
+    ],
+  },
+  obsidian: {
+    label: 'Midnight Obsidian',
+    pattern: 'dots',
+    font: 'modern',
+    relief: 'soft',
+    vars: {
+      '--bg': '#0b0f17',
+      '--bg-dot': 'rgba(148, 163, 184, 0.14)',
+      '--bg-glow': 'rgba(56, 189, 248, 0.14)',
+      '--surface': '#131a29',
+      '--card-bg': 'rgba(19, 26, 41, 0.9)',
+      '--surface-2': '#1a2336',
+      '--input-bg': '#0f1623',
+      '--border': '#2b3854',
+      '--ink': '#f1f5f9',
+      '--ink-hover': '#ffffff',
+      '--ink-inverse': '#0b0f17',
+      '--muted': '#94a3b8',
+      '--accent': '#38bdf8',
+      '--accent-soft': 'rgba(56, 189, 248, 0.15)',
+      '--success': '#34d399',
+      '--success-soft': 'rgba(52, 211, 153, 0.16)',
+      '--warn': '#fbbf24',
+      '--danger': '#fb7185',
+      '--danger-soft': 'rgba(251, 113, 133, 0.16)',
+      '--danger-hover': 'rgba(251, 113, 133, 0.28)',
+    },
+    particles: [
+      'rgba(56, 189, 248, 0.5)',
+      'rgba(52, 211, 153, 0.4)',
+      'rgba(129, 140, 248, 0.38)',
+      'rgba(241, 245, 249, 0.25)',
+    ],
+  },
+  blueprint: {
+    label: 'Blueprint Studio',
+    pattern: 'grid',
+    font: 'mono',
+    relief: 'paper',
+    vars: {
+      '--bg': '#0a2540',
+      '--bg-dot': 'rgba(56, 189, 248, 0.15)',
+      '--bg-glow': 'rgba(34, 211, 238, 0.16)',
+      '--surface': '#0f3052',
+      '--card-bg': 'rgba(15, 48, 82, 0.9)',
+      '--surface-2': '#153b63',
+      '--input-bg': '#0b2947',
+      '--border': '#255685',
+      '--ink': '#e0f2fe',
+      '--ink-hover': '#ffffff',
+      '--ink-inverse': '#082036',
+      '--muted': '#93c5fd',
+      '--accent': '#22d3ee',
+      '--accent-soft': 'rgba(34, 211, 238, 0.16)',
+      '--success': '#4ade80',
+      '--success-soft': 'rgba(74, 222, 128, 0.16)',
+      '--warn': '#facc15',
+      '--danger': '#fda4af',
+      '--danger-soft': 'rgba(253, 164, 175, 0.18)',
+      '--danger-hover': 'rgba(253, 164, 175, 0.3)',
+    },
+    particles: [
+      'rgba(34, 211, 238, 0.52)',
+      'rgba(147, 197, 253, 0.42)',
+      'rgba(224, 242, 254, 0.3)',
+    ],
+  },
+  sage: {
+    label: 'Forest Sage',
+    pattern: 'dots',
+    font: 'editorial',
+    relief: 'paper',
+    vars: {
+      '--bg': '#e9efe9',
+      '--bg-dot': 'rgba(19, 42, 30, 0.09)',
+      '--bg-glow': 'rgba(247, 252, 247, 0.72)',
+      '--surface': '#f7faf7',
+      '--card-bg': 'rgba(247, 250, 247, 0.92)',
+      '--surface-2': '#edf4ed',
+      '--input-bg': '#ffffff',
+      '--border': '#c2d4c2',
+      '--ink': '#132a1e',
+      '--ink-hover': '#1c3e2c',
+      '--ink-inverse': '#f7faf7',
+      '--muted': '#476252',
+      '--accent': '#059669',
+      '--accent-soft': '#dff5ec',
+      '--success': '#15803d',
+      '--success-soft': '#dcfce7',
+      '--warn': '#b45309',
+      '--danger': '#b91c1c',
+      '--danger-soft': '#fdecec',
+      '--danger-hover': '#fbd5d5',
+    },
+    particles: [
+      'rgba(5, 150, 105, 0.45)',
+      'rgba(21, 128, 61, 0.35)',
+      'rgba(71, 98, 82, 0.3)',
+      'rgba(19, 42, 30, 0.24)',
+    ],
+  },
+  sunset: {
+    label: 'Sunset Ember',
+    pattern: 'clean',
+    font: 'modern',
+    relief: 'soft',
+    vars: {
+      '--bg': '#161015',
+      '--bg-dot': 'rgba(251, 191, 36, 0.12)',
+      '--bg-glow': 'rgba(251, 113, 133, 0.16)',
+      '--surface': '#211820',
+      '--card-bg': 'rgba(33, 24, 32, 0.91)',
+      '--surface-2': '#2b1f29',
+      '--input-bg': '#1a1319',
+      '--border': '#463342',
+      '--ink': '#fef3c7',
+      '--ink-hover': '#ffffff',
+      '--ink-inverse': '#161015',
+      '--muted': '#d6b49d',
+      '--accent': '#fb7185',
+      '--accent-soft': 'rgba(251, 113, 133, 0.18)',
+      '--success': '#34d399',
+      '--success-soft': 'rgba(52, 211, 153, 0.16)',
+      '--warn': '#f59e0b',
+      '--danger': '#f87171',
+      '--danger-soft': 'rgba(248, 113, 113, 0.18)',
+      '--danger-hover': 'rgba(248, 113, 113, 0.3)',
+    },
+    particles: [
+      'rgba(251, 113, 133, 0.5)',
+      'rgba(245, 158, 11, 0.42)',
+      'rgba(254, 243, 199, 0.28)',
+    ],
+  },
+  mono: {
+    label: 'Monochrome Ink',
+    pattern: 'grid',
+    font: 'mono',
+    relief: 'flat',
+    vars: {
+      '--bg': '#fafafa',
+      '--bg-dot': 'rgba(9, 9, 11, 0.08)',
+      '--bg-glow': 'rgba(255, 255, 255, 0.85)',
+      '--surface': '#ffffff',
+      '--card-bg': 'rgba(255, 255, 255, 0.94)',
+      '--surface-2': '#f4f4f5',
+      '--input-bg': '#ffffff',
+      '--border': '#d4d4d8',
+      '--ink': '#09090b',
+      '--ink-hover': '#27272a',
+      '--ink-inverse': '#ffffff',
+      '--muted': '#52525b',
+      '--accent': '#18181b',
+      '--accent-soft': '#e4e4e7',
+      '--success': '#15803d',
+      '--success-soft': '#dcfce7',
+      '--warn': '#b45309',
+      '--danger': '#dc2626',
+      '--danger-soft': '#fee2e2',
+      '--danger-hover': '#fecaca',
+    },
+    particles: [
+      'rgba(9, 9, 11, 0.35)',
+      'rgba(82, 82, 91, 0.3)',
+      'rgba(161, 161, 170, 0.32)',
+    ],
+  },
+});
+
+const DEFAULT_THEME_STATE = Object.freeze({
+  preset: 'paper',
+  customAccent: null,
+  pattern: 'dots',
+  font: 'editorial',
+  relief: 'paper',
+  particleStyle: 'dashes',
+  particleDensity: 'balanced',
+  particlesEnabled: true,
+});
+
+function isValidHexColor(val) {
+  return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim());
+}
+
+function hexToRgba(hex, alpha) {
+  if (!isValidHexColor(hex)) return null;
+  const clean = hex.trim().slice(1);
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function sanitizeThemeState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const preset = Object.prototype.hasOwnProperty.call(THEME_PRESETS, src.preset) ? src.preset : 'paper';
+  const presetDef = THEME_PRESETS[preset];
+  const pattern = ['dots', 'grid', 'clean'].includes(src.pattern) ? src.pattern : presetDef.pattern;
+  const font = ['editorial', 'modern', 'mono'].includes(src.font) ? src.font : presetDef.font;
+  const relief = ['paper', 'soft', 'flat'].includes(src.relief) ? src.relief : presetDef.relief;
+  const particleStyle = ['dashes', 'orbs', 'sparks'].includes(src.particleStyle) ? src.particleStyle : 'dashes';
+  const particleDensity = ['low', 'balanced', 'rich'].includes(src.particleDensity) ? src.particleDensity : 'balanced';
+  const customAccent = isValidHexColor(src.customAccent) ? src.customAccent.trim().toLowerCase() : null;
+  const particlesEnabled = typeof src.particlesEnabled === 'boolean' ? src.particlesEnabled : true;
+  return { preset, customAccent, pattern, font, relief, particleStyle, particleDensity, particlesEnabled };
+}
+
+function loadThemeState() {
+  try {
+    return sanitizeThemeState(JSON.parse(localStorage.getItem(STORAGE_THEME_KEY) || '{}'));
+  } catch {
+    return { ...DEFAULT_THEME_STATE };
+  }
+}
+
+let currentTheme = loadThemeState();
+
+function applyThemeState(nextState, { persist = true } = {}) {
+  currentTheme = sanitizeThemeState(nextState);
+  const presetDef = THEME_PRESETS[currentTheme.preset];
+  const root = document.documentElement;
+
+  for (const [k, v] of Object.entries(presetDef.vars)) {
+    root.style.setProperty(k, v);
+  }
+
+  let effectiveAccent = presetDef.vars['--accent'];
+  let palette = [...presetDef.particles];
+  if (currentTheme.customAccent) {
+    effectiveAccent = currentTheme.customAccent;
+    root.style.setProperty('--accent', effectiveAccent);
+    const soft = hexToRgba(effectiveAccent, 0.16);
+    if (soft) root.style.setProperty('--accent-soft', soft);
+    const pCol = hexToRgba(effectiveAccent, 0.48);
+    if (pCol) palette = [pCol, ...palette.slice(0, 3)];
+  }
+
+  root.dataset.pattern = currentTheme.pattern;
+  root.dataset.font = currentTheme.font;
+  root.dataset.relief = currentTheme.relief;
+
+  if (els.themePresetCards) {
+    els.themePresetCards.forEach((card) => {
+      const isActive = card.dataset.themePreset === currentTheme.preset;
+      card.classList.toggle('active', isActive);
+      card.setAttribute('aria-checked', String(isActive));
+    });
+  }
+  if (els.activeThemePill) {
+    els.activeThemePill.textContent = currentTheme.customAccent ? `${presetDef.label} • Custom` : presetDef.label;
+  }
+  if (els.customAccentPicker) els.customAccentPicker.value = effectiveAccent;
+  if (els.themePatternSelect) els.themePatternSelect.value = currentTheme.pattern;
+  if (els.themeFontSelect) els.themeFontSelect.value = currentTheme.font;
+  if (els.themeReliefSelect) els.themeReliefSelect.value = currentTheme.relief;
+  if (els.particleStyleSelect) els.particleStyleSelect.value = currentTheme.particleStyle;
+  if (els.particleDensitySelect) els.particleDensitySelect.value = currentTheme.particleDensity;
+  if (els.particlesEnabledCheckbox) els.particlesEnabledCheckbox.checked = currentTheme.particlesEnabled;
+
+  if (persist) {
+    localStorage.setItem(STORAGE_THEME_KEY, JSON.stringify(currentTheme));
+  }
+
+  window.dispatchEvent(new CustomEvent('freesend:theme-change', {
+    detail: {
+      palette,
+      style: currentTheme.particleStyle,
+      density: currentTheme.particleDensity,
+      enabled: currentTheme.particlesEnabled,
+    },
+  }));
+}
+
+els.themeQuickBtn?.addEventListener('click', () => switchTab('themes'));
+
+els.themePresetCards?.forEach((card) => {
+  card.addEventListener('click', () => {
+    const id = card.dataset.themePreset;
+    const def = THEME_PRESETS[id];
+    if (!def) return;
+    applyThemeState({
+      ...currentTheme,
+      preset: id,
+      customAccent: null,
+      pattern: def.pattern,
+      font: def.font,
+      relief: def.relief,
+    });
+    toast(`Theme switched to ${def.label}`);
+  });
+});
+
+els.customAccentPicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) {
+    applyThemeState({ ...currentTheme, customAccent: e.target.value });
+  }
+});
+
+els.accentChips?.forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const hex = chip.dataset.accentColor;
+    if (isValidHexColor(hex)) {
+      applyThemeState({ ...currentTheme, customAccent: hex });
+    }
+  });
+});
+
+els.clearCustomAccentBtn?.addEventListener('click', () => {
+  applyThemeState({ ...currentTheme, customAccent: null });
+});
+
+els.themePatternSelect?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, pattern: e.target.value });
+});
+
+els.themeFontSelect?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, font: e.target.value });
+});
+
+els.themeReliefSelect?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, relief: e.target.value });
+});
+
+els.particleStyleSelect?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, particleStyle: e.target.value });
+});
+
+els.particleDensitySelect?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, particleDensity: e.target.value });
+});
+
+els.particlesEnabledCheckbox?.addEventListener('change', (e) => {
+  applyThemeState({ ...currentTheme, particlesEnabled: e.target.checked });
+});
+
+els.resetThemeBtn?.addEventListener('click', () => {
+  applyThemeState({ ...DEFAULT_THEME_STATE });
+  toast('Theme restored to Warm Paper');
+});
+
+applyThemeState(currentTheme, { persist: false });
+
 initServiceWorker();
 checkServerHealth();
 renderPairedAndHistory();
