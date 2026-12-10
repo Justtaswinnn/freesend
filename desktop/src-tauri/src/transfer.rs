@@ -97,21 +97,57 @@ pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, Stri
     Ok(out)
 }
 
+fn is_win_reserved(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or("");
+    matches!(
+        stem,
+        "con" | "prn" | "aux" | "nul"
+            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+    )
+}
+
 fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
     let mut rel = PathBuf::new();
-    for seg in relative_path.replace('\\', "/").split('/') {
-        if !seg.is_empty() && seg != "." && seg != ".." {
-            rel.push(seg);
+    for raw_seg in relative_path.replace('\\', "/").split('/') {
+        let cleaned: String = raw_seg
+            .trim()
+            .chars()
+            .map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c })
+            .collect();
+        if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+            let safe_seg = if is_win_reserved(&cleaned) {
+                format!("_{cleaned}")
+            } else {
+                cleaned
+            };
+            rel.push(safe_seg);
         }
     }
     if rel.as_os_str().is_empty() {
         rel.push("download.bin");
     }
-    let joined = out_dir.join(rel);
+    let mut joined = out_dir.join(rel);
+    if joined
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.ends_with(".freesend-part"))
+        .unwrap_or(false)
+    {
+        joined.set_file_name(format!("{}.bin", joined.file_name().unwrap().to_string_lossy()));
+    }
     if !joined.starts_with(out_dir) {
         return Err(format!("Blocked unsafe path: {relative_path}"));
     }
     Ok(joined)
+}
+
+fn validate_ws_url(url_str: &str) -> Result<(), String> {
+    if !url_str.starts_with("ws://") && !url_str.starts_with("wss://") {
+        return Err("Server URL must start with ws:// or wss://".to_string());
+    }
+    Ok(())
 }
 
 async fn hash_file_prefix(path: &Path, byte_count: u64) -> Result<Sha256, String> {
@@ -212,6 +248,7 @@ pub async fn run_desktop_send(
     text: Option<String>,
     multi_recipient: bool,
 ) -> Result<(), String> {
+    validate_ws_url(&server_url)?;
     manager.cancel_active().await;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     *manager.active_cancel.lock().await = Some(cancel_tx);
@@ -610,6 +647,7 @@ pub async fn run_desktop_receive(
     default_out_dir: String,
     device_name: String,
 ) -> Result<(), String> {
+    validate_ws_url(&server_url)?;
     manager.cancel_active().await;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     *manager.active_cancel.lock().await = Some(cancel_tx);
@@ -645,6 +683,7 @@ pub async fn run_desktop_receive(
     let mut last_seq_by_role: HashMap<u32, u64> = HashMap::new();
 
     let mut manifest: Vec<ManifestFile> = Vec::new();
+    let mut manifest_accepted = false;
     let mut total_bytes: u64 = 0;
     let mut received_total: u64 = 0;
     let mut out_dir = PathBuf::from(default_out_dir);
@@ -801,12 +840,24 @@ pub async fn run_desktop_receive(
                                 }
 
                                 started = Instant::now();
+                                manifest_accepted = true;
                                 let acc_msg = serde_json::json!({ "kind": "accept", "offsets": offsets });
                                 let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
                                 send_seq += 1;
                                 ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await.map_err(|e| e.to_string())?;
                             } else if kind == "file-done" {
+                                if !manifest_accepted { continue; }
                                 let idx = ctrl.get("fileIndex").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                if let Some(meta) = manifest.get(idx as usize) {
+                                    let actual_len = file_received.get(&idx).copied().unwrap_or(0);
+                                    if actual_len != meta.size {
+                                        let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                            "kind": "error",
+                                            "message": format!("Size mismatch on {}", meta.relative_path)
+                                        }));
+                                        break;
+                                    }
+                                }
                                 if let Some(mut entry) = writers.remove(&idx) {
                                     entry.writer.flush().await.map_err(|e| e.to_string())?;
                                     drop(entry.writer);
@@ -838,8 +889,17 @@ pub async fn run_desktop_receive(
                                 break;
                             }
                         } else if dec.frame_type == FRAME_CHUNK {
+                            if !manifest_accepted { continue; }
                             let idx = dec.meta_a;
                             let Some(meta) = manifest.get(idx as usize) else { continue; };
+                            let expected_off = file_received.get(&idx).copied().unwrap_or(0);
+                            if dec.meta_b != expected_off || expected_off.saturating_add(dec.plaintext.len() as u64) > meta.size {
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "error",
+                                    "message": "Invalid chunk offset or declared size exceeded"
+                                }));
+                                break;
+                            }
                             if !writers.contains_key(&idx) {
                                 let final_path = sanitize_output_path(&out_dir, &meta.relative_path)?;
                                 if let Some(parent) = final_path.parent() {
@@ -903,4 +963,30 @@ async fn _tcp_helpers_keepalive(mut s: TcpStream) -> Result<(), String> {
     write_tcp_frame(&mut s, &[]).await?;
     let _ = read_tcp_frame(&mut s).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_output_path_and_ws_url() {
+        let base = Path::new("C:\\downloads");
+        let traversal = sanitize_output_path(base, "../../etc/passwd").unwrap();
+        assert!(traversal.starts_with(base));
+        assert!(!traversal.to_string_lossy().contains(".."));
+
+        let reserved = sanitize_output_path(base, "CON.txt").unwrap();
+        assert_eq!(reserved.file_name().unwrap().to_string_lossy(), "_CON.txt");
+
+        let spoof = sanitize_output_path(base, "payload.freesend-part").unwrap();
+        assert_eq!(
+            spoof.file_name().unwrap().to_string_lossy(),
+            "payload.freesend-part.bin"
+        );
+
+        assert!(validate_ws_url("wss://example.com/ws").is_ok());
+        assert!(validate_ws_url("ws://127.0.0.1:3000/ws").is_ok());
+        assert!(validate_ws_url("javascript:alert(1)").is_err());
+    }
 }

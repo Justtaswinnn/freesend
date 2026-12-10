@@ -20,7 +20,17 @@ const WEB_DIR = path.join(ROOT_DIR, 'web');
 const SHARED_DIR = path.join(ROOT_DIR, 'shared');
 
 const MAX_WS_PAYLOAD = 8 * 1024 * 1024;
+const MAX_SIGNAL_JSON = 64 * 1024;
 const RELAY_HEADER_SIZE = 9;
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'geolocation=(), microphone=()',
+};
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -56,7 +66,15 @@ function encodeWsFrame(opcode, payloadBuffer) {
 }
 
 function resolveStaticFile(urlPath) {
-  const cleanUrl = urlPath.split('?')[0];
+  let cleanUrl;
+  try {
+    cleanUrl = decodeURIComponent(urlPath.split('?')[0]);
+  } catch {
+    return null;
+  }
+  const hasDotSegment = cleanUrl.split('/').some((seg) => seg.startsWith('.'));
+  if (hasDotSegment) return null;
+
   if (cleanUrl.startsWith('/shared/')) {
     const rel = cleanUrl.slice('/shared/'.length);
     const full = path.resolve(SHARED_DIR, rel);
@@ -67,6 +85,20 @@ function resolveStaticFile(urlPath) {
   const full = path.resolve(WEB_DIR, rel);
   if (full !== WEB_DIR && !full.startsWith(WEB_DIR + path.sep)) return null;
   return full;
+}
+
+function sanitizeClientInfo(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const deviceName = typeof raw.deviceName === 'string' ? raw.deviceName.trim().slice(0, 64) : 'Peer';
+  const role = raw.role === 'sender' || raw.role === 'receiver' ? raw.role : undefined;
+  return {
+    deviceName: deviceName || 'Peer',
+    ...(role ? { role } : {}),
+    supportsWebRTC: Boolean(raw.supportsWebRTC),
+    forceRelay: Boolean(raw.forceRelay),
+    isCli: Boolean(raw.isCli),
+    isDesktop: Boolean(raw.isDesktop),
+  };
 }
 
 function getClientIp(req, trustProxy) {
@@ -84,22 +116,39 @@ export function createFreeSendServer({
   host = process.env.HOST || '0.0.0.0',
   maxConnPerIp = Number(process.env.MAX_CONN_PER_IP || 30),
   maxRoomsPerIp = Number(process.env.MAX_ROOMS_PER_IP || 12),
+  maxJoinsPerMinute = Number(process.env.MAX_JOINS_PER_MIN || 30),
   idleRoomTtlMs = Number(process.env.ROOM_IDLE_TTL_MS || 15 * 60 * 1000),
   trustProxy = process.env.TRUST_PROXY === 'true',
 } = {}) {
-  // roomId -> { peers: Map<peerId, client>, maxPeers: number, creatorIp: string, lastActivity: number }
+  // roomId -> { peers: Map<peerId, client>, maxPeers: number, senderLocked: boolean, creatorIp: string, lastActivity: number }
   const rooms = new Map();
   const clients = new Set();
   const connCountByIp = new Map();
   const roomCountByIp = new Map();
+  const joinTimestampsByIp = new Map();
   const startedAt = Date.now();
   let totalRelayedBytes = 0;
+
+  function allowJoinForIp(ip) {
+    const now = Date.now();
+    const windowStart = now - 60_000;
+    const prev = joinTimestampsByIp.get(ip) || [];
+    const recent = prev.filter((ts) => ts > windowStart);
+    if (recent.length >= maxJoinsPerMinute) {
+      joinTimestampsByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    joinTimestampsByIp.set(ip, recent);
+    return true;
+  }
 
   const httpServer = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
 
     if (urlPath === '/health') {
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
       });
@@ -120,7 +169,7 @@ export function createFreeSendServer({
 
     const fullPath = resolveStaticFile(urlPath);
     if (!fullPath) {
-      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Forbidden');
       return;
     }
@@ -130,11 +179,12 @@ export function createFreeSendServer({
         if (err.code === 'ENOENT' && !path.extname(fullPath)) {
           fs.readFile(path.join(WEB_DIR, 'index.html'), (err2, html) => {
             if (err2) {
-              res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+              res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
               res.end('Not found');
               return;
             }
             res.writeHead(200, {
+              ...SECURITY_HEADERS,
               'Content-Type': 'text/html; charset=utf-8',
               'Cache-Control': 'no-cache',
             });
@@ -143,6 +193,7 @@ export function createFreeSendServer({
           return;
         }
         res.writeHead(err.code === 'ENOENT' ? 404 : 500, {
+          ...SECURITY_HEADERS,
           'Content-Type': 'text/plain; charset=utf-8',
         });
         res.end(err.code === 'ENOENT' ? 'Not found' : 'Internal server error');
@@ -150,6 +201,7 @@ export function createFreeSendServer({
       }
       const ext = path.extname(fullPath).toLowerCase();
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Cache-Control': 'no-cache',
       });
@@ -241,6 +293,10 @@ export function createFreeSendServer({
   }
 
   function handleTextMessage(client, rawText) {
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_SIGNAL_JSON) {
+      sendJson(client, { type: 'error', message: 'Signaling message too large' });
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(rawText);
@@ -250,6 +306,10 @@ export function createFreeSendServer({
     if (!msg || typeof msg.type !== 'string') return;
 
     if (msg.type === 'join' && typeof msg.roomId === 'string') {
+      if (!allowJoinForIp(client.ip)) {
+        sendJson(client, { type: 'error', message: 'Join rate limit exceeded; retry shortly' });
+        return;
+      }
       const cleanRoom = msg.roomId.trim().slice(0, 128);
       if (!/^[a-fA-F0-9]{16,128}$/.test(cleanRoom)) {
         sendJson(client, { type: 'error', message: 'Invalid roomId format' });
@@ -258,6 +318,8 @@ export function createFreeSendServer({
 
       leaveRoom(client);
 
+      const safeInfo = sanitizeClientInfo(msg.clientInfo);
+      const isSender = safeInfo.role === 'sender';
       let room = rooms.get(cleanRoom);
       if (!room) {
         const currentIpRooms = roomCountByIp.get(client.ip) || 0;
@@ -265,18 +327,25 @@ export function createFreeSendServer({
           sendJson(client, { type: 'error', message: 'Too many active rooms from your IP' });
           return;
         }
-        const requestedMax = msg.multiRecipient ? Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50) : 2;
+        const requestedMax = isSender && msg.multiRecipient
+          ? Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50)
+          : 2;
         room = {
           peers: new Map(),
           maxPeers: requestedMax,
+          senderLocked: isSender,
           creatorIp: client.ip,
           lastActivity: Date.now(),
         };
         rooms.set(cleanRoom, room);
         roomCountByIp.set(client.ip, currentIpRooms + 1);
-      } else if (msg.multiRecipient) {
-        const requestedMax = Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50);
-        room.maxPeers = Math.max(room.maxPeers, requestedMax);
+      } else if (isSender && !room.senderLocked) {
+        // Lock room capacity once the sender joins (handles multi-recipient when a receiver joined slightly earlier)
+        room.senderLocked = true;
+        if (msg.multiRecipient) {
+          const requestedMax = Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50);
+          room.maxPeers = Math.max(room.maxPeers, requestedMax);
+        }
       }
 
       if (room.peers.size >= room.maxPeers) {
@@ -292,7 +361,7 @@ export function createFreeSendServer({
       room.peers.set(client.peerId, client);
       room.lastActivity = Date.now();
       client.roomId = cleanRoom;
-      client.clientInfo = msg.clientInfo && typeof msg.clientInfo === 'object' ? msg.clientInfo : {};
+      client.clientInfo = safeInfo;
 
       sendJson(client, {
         type: 'joined',

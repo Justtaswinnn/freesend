@@ -90,13 +90,20 @@ async function collectInputFiles(inputPaths) {
   return files;
 }
 
+const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 function sanitizeOutputPath(outDir, relativePath) {
   const base = path.resolve(outDir);
   const parts = String(relativePath || 'download.bin')
     .replace(/\\/g, '/')
     .split('/')
-    .filter((seg) => seg && seg !== '.' && seg !== '..');
-  const safeRel = parts.length > 0 ? parts.join(path.sep) : 'download.bin';
+    .map((seg) => seg.replace(/[\x00-\x1f<>:"|?*]/g, '_').trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .map((seg) => (WIN_RESERVED_RE.test(seg) ? `_${seg}` : seg));
+  let safeRel = parts.length > 0 ? parts.join(path.sep) : 'download.bin';
+  if (safeRel.endsWith('.freesend-part')) {
+    safeRel += '.bin';
+  }
   const target = path.resolve(base, safeRel);
   if (target !== base && !target.startsWith(base + path.sep)) {
     throw new Error(`Unsafe relative path blocked: ${relativePath}`);
@@ -673,6 +680,7 @@ export async function receiveCommand({
   let closed = false;
 
   let manifest = [];
+  let manifestAccepted = false;
   let totalBytes = 0;
   let receivedTotal = 0;
   let startedAt = Date.now();
@@ -801,8 +809,17 @@ export async function receiveCommand({
         }
 
         startedAt = Date.now();
+        manifestAccepted = true;
         await sendControl({ kind: 'accept', offsets: resumeOffsets });
       } else if (msg.kind === 'file-done') {
+        if (!manifestAccepted) return;
+        const meta = manifest[msg.fileIndex];
+        const actualReceived = fileReceived.get(msg.fileIndex) || 0;
+        if (meta && actualReceived !== meta.size) {
+          cleanup();
+          rejectDone(new Error(`Size mismatch for ${meta.relativePath || meta.name}: expected ${meta.size}, got ${actualReceived}`));
+          return;
+        }
         const entry = writers.get(msg.fileIndex);
         if (entry) {
           await new Promise((resolve, reject) => {
@@ -841,9 +858,17 @@ export async function receiveCommand({
     }
 
     if (decoded.frameType === FRAME_TYPE.CHUNK) {
+      if (!manifestAccepted) return;
       const fileIndex = decoded.metaA;
       const meta = manifest[fileIndex];
       if (!meta) return;
+
+      const expectedOffset = fileReceived.get(fileIndex) || 0;
+      if (decoded.metaB !== expectedOffset || expectedOffset + decoded.plaintext.byteLength > meta.size) {
+        cleanup();
+        rejectDone(new Error(`Invalid chunk offset or size overflow on file ${fileIndex}`));
+        return;
+      }
 
       let entry = writers.get(fileIndex);
       if (!entry) {

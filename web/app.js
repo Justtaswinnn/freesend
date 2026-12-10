@@ -307,9 +307,14 @@ function switchTab(name) {
 els.tabs.forEach((tab) => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
 els.settingsBtn.addEventListener('click', () => els.settingsDrawer.classList.toggle('hidden'));
 els.saveSettingsBtn.addEventListener('click', () => {
+  const candidateUrl = els.signalUrlInput.value.trim() || getDefaultSignalUrl();
+  if (!/^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(candidateUrl)) {
+    toast('Relay URL must start with ws:// or wss://');
+    return;
+  }
   settings = {
-    signalUrl: els.signalUrlInput.value.trim() || getDefaultSignalUrl(),
-    deviceName: els.deviceNameInput.value.trim() || guessDeviceName(),
+    signalUrl: candidateUrl,
+    deviceName: (els.deviceNameInput.value.trim() || guessDeviceName()).slice(0, 64),
   };
   localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
   els.settingsDrawer.classList.add('hidden');
@@ -738,7 +743,7 @@ function renderSendPeers(room) {
           <span>${escapeHtml(p.statusText)}</span>
         </span>
         <span class="file-item-size">${pct}% (${formatBytes(p.sentBytes)})</span>
-        ${p.transferring ? `<button class="btn btn-secondary btn-xs" data-peer-pause="${p.id}" type="button">${p.paused ? 'Resume' : 'Pause'}</button>` : ''}
+        ${p.transferring ? `<button class="btn btn-secondary btn-xs" data-peer-pause="${escapeHtml(p.id)}" type="button">${p.paused ? 'Resume' : 'Pause'}</button>` : ''}
       </li>`;
     })
     .join('');
@@ -1088,7 +1093,14 @@ async function createStreamWriter(fileMeta, { dirHandle, resumeFileHandle, resum
   }
 
   if (dirHandle) {
-    const parts = (fileMeta.relativePath || fileMeta.name).split(/[/\\]+/).filter(Boolean);
+    const winReserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+    const parts = String(fileMeta.relativePath || fileMeta.name || 'download.bin')
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.replace(/[\x00-\x1f<>:"|?*]/g, '_').trim())
+      .filter((s) => s && s !== '.' && s !== '..')
+      .map((s) => (winReserved.test(s) ? `_${s}` : s));
+    if (parts.length === 0) parts.push('download.bin');
     let cur = dirHandle;
     for (let i = 0; i < parts.length - 1; i++) {
       cur = await cur.getDirectoryHandle(parts[i], { create: true });
@@ -1212,6 +1224,7 @@ async function connectReceiver(rawInput) {
     link: null,
     senderPeerId: null,
     manifest: [],
+    accepted: false,
     totalBytes: 0,
     receivedTotal: 0,
     fileReceived: new Map(),
@@ -1248,8 +1261,12 @@ async function connectReceiver(rawInput) {
       },
       onControl: async (msg) => {
         if (msg.kind === 'manifest') {
-          state.manifest = msg.files || [];
-          state.totalBytes = state.manifest.reduce((s, f) => s + (f.size || 0), 0);
+          const rawFiles = Array.isArray(msg.files) ? msg.files : [];
+          state.manifest = rawFiles.filter(
+            (f) => f && typeof f.name === 'string' && Number.isFinite(f.size) && f.size >= 0
+          );
+          state.accepted = false;
+          state.totalBytes = state.manifest.reduce((s, f) => s + f.size, 0);
 
           if (msg.text) {
             els.recvTextBox.classList.remove('hidden');
@@ -1273,6 +1290,14 @@ async function connectReceiver(rawInput) {
             els.recvStatusPill.textContent = 'Text received';
           }
         } else if (msg.kind === 'file-done') {
+          if (!state.accepted) return;
+          const meta = state.manifest[msg.fileIndex];
+          const actualBytes = state.fileReceived.get(msg.fileIndex) || 0;
+          if (meta && actualBytes !== meta.size) {
+            toast(`Size mismatch on ${meta.name}: expected ${meta.size}, got ${actualBytes}`);
+            stopReceiving('Size mismatch');
+            return;
+          }
           const writer = state.writers.get(msg.fileIndex);
           if (writer) {
             await writer.close();
@@ -1312,10 +1337,16 @@ async function connectReceiver(rawInput) {
           stopReceiving('Cancelled');
         }
       },
-      onChunk: async ({ fileIndex, data }) => {
-        if (state.cancelled) return;
+      onChunk: async ({ fileIndex, offset, data }) => {
+        if (state.cancelled || !state.accepted) return;
         const meta = state.manifest[fileIndex];
         if (!meta) return;
+        const expectedOffset = state.fileReceived.get(fileIndex) || 0;
+        if (offset !== expectedOffset || expectedOffset + data.byteLength > meta.size) {
+          toast('Security check: invalid chunk offset or size overflow');
+          stopReceiving('Blocked malformed chunk');
+          return;
+        }
 
         let writer = state.writers.get(fileIndex);
         if (!writer) {
@@ -1457,6 +1488,7 @@ els.acceptFilesBtn.addEventListener('click', async () => {
   }
 
   activeRecv.startedAt = performance.now();
+  activeRecv.accepted = true;
   els.recvDecisionBar.classList.add('hidden');
   els.recvProgressBox.classList.remove('hidden');
   els.recvStatusPill.textContent = 'Streaming to disk...';
@@ -1491,6 +1523,7 @@ els.resumeFileBtn.addEventListener('click', async () => {
       resumeOffset: existing.size,
     });
     activeRecv.startedAt = performance.now();
+    activeRecv.accepted = true;
     els.recvDecisionBar.classList.add('hidden');
     els.recvProgressBox.classList.remove('hidden');
     els.recvStatusPill.textContent = `Resuming from ${formatBytes(existing.size)}...`;

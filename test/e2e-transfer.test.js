@@ -225,3 +225,63 @@ test('Server enforces 1-to-1 room limit by default and per-IP room cap', async (
     await server.close();
   }
 });
+
+test('Security: HTTP headers, dotfile/traversal blocking, room lock, and join rate-limiting', async () => {
+  const server = createFreeSendServer({ port: 0, host: '127.0.0.1', maxJoinsPerMinute: 4 });
+  const addr = await server.listen();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
+
+  const connectWs = () =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(wsUrl);
+      ws.addEventListener('open', () => resolve(ws));
+    });
+  const nextMsg = (ws) =>
+    new Promise((resolve) => {
+      ws.addEventListener('message', (e) => resolve(JSON.parse(e.data)), { once: true });
+    });
+
+  const sockets = [];
+  try {
+    const homeRes = await fetch(`${baseUrl}/`);
+    assert.equal(homeRes.status, 200);
+    assert.equal(homeRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(homeRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(homeRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok(homeRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
+
+    const dotRes = await fetch(`${baseUrl}/.env`);
+    assert.equal(dotRes.status, 403);
+    const travRes = await fetch(`${baseUrl}/shared/..%2fpackage.json`);
+    assert.equal(travRes.status, 403);
+
+    // Receiver cannot escalate a 1-to-1 sender-locked room to multiRecipient
+    const [w1, w2, w3] = await Promise.all([connectWs(), connectWs(), connectWs()]);
+    sockets.push(w1, w2, w3);
+
+    const roomLock = 'b'.repeat(64);
+    w1.send(JSON.stringify({ type: 'join', roomId: roomLock, multiRecipient: false, clientInfo: { role: 'sender' } }));
+    assert.equal((await nextMsg(w1)).type, 'joined');
+
+    w2.send(JSON.stringify({ type: 'join', roomId: roomLock, multiRecipient: true, maxPeers: 50, clientInfo: { role: 'receiver' } }));
+    const m2 = await nextMsg(w2);
+    assert.equal(m2.type, 'joined');
+    assert.equal(m2.maxPeers, 2);
+
+    w3.send(JSON.stringify({ type: 'join', roomId: roomLock, clientInfo: { role: 'receiver' } }));
+    assert.equal((await nextMsg(w3)).type, 'room-full');
+
+    // 4th join succeeds (maxJoinsPerMinute = 4), 5th triggers rate limit
+    w3.send(JSON.stringify({ type: 'join', roomId: 'c'.repeat(64) }));
+    assert.equal((await nextMsg(w3)).type, 'joined');
+
+    w3.send(JSON.stringify({ type: 'join', roomId: 'd'.repeat(64) }));
+    const rateMsg = await nextMsg(w3);
+    assert.equal(rateMsg.type, 'error');
+    assert.match(rateMsg.message, /rate limit/i);
+  } finally {
+    for (const s of sockets) s.close();
+    await server.close();
+  }
+});
