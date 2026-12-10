@@ -234,6 +234,10 @@ function toast(msg) {
   setTimeout(() => el.remove(), 3400);
 }
 
+function setTransferPulse(active) {
+  window.dispatchEvent(new CustomEvent('freesend:transfer-pulse', { detail: { active } }));
+}
+
 // ---------- Service Worker & Disk Capabilities ----------
 let swReady = false;
 
@@ -968,6 +972,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
   if (peerState.transferring) return;
   peerState.transferring = true;
   peerState.statusText = 'Streaming...';
+  setTransferPulse(true);
   let lastRender = 0;
 
   try {
@@ -1030,6 +1035,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
     await peerState.link.sendControl({ kind: 'transfer-complete' });
     peerState.statusText = 'Completed ✓';
     peerState.transferring = false;
+    setTransferPulse(false);
     renderSendPeers(room);
     toast(`Sent ${room.filesSnapshot.length} file(s) to ${peerState.link.peerName}`);
     addHistoryEntry({
@@ -1041,6 +1047,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
   } catch (err) {
     peerState.statusText = `Error: ${err.message}`;
     peerState.transferring = false;
+    setTransferPulse(false);
     renderSendPeers(room);
   }
 }
@@ -1314,6 +1321,7 @@ async function connectReceiver(rawInput) {
           }
           await link.sendAck(msg.fileIndex, state.fileReceived.get(msg.fileIndex) || 0);
         } else if (msg.kind === 'transfer-complete') {
+          setTransferPulse(false);
           await link.sendControl({ kind: 'transfer-ack' }).catch(() => {});
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
           els.recvProgressLabel.textContent = 'Saved & SHA-256 verified!';
@@ -1489,6 +1497,7 @@ els.acceptFilesBtn.addEventListener('click', async () => {
 
   activeRecv.startedAt = performance.now();
   activeRecv.accepted = true;
+  setTransferPulse(true);
   els.recvDecisionBar.classList.add('hidden');
   els.recvProgressBox.classList.remove('hidden');
   els.recvStatusPill.textContent = 'Streaming to disk...';
@@ -1555,6 +1564,7 @@ els.recvCancelBtn.addEventListener('click', async () => {
 els.disconnectRecvBtn.addEventListener('click', () => stopReceiving('Disconnected'));
 
 function stopReceiving(reason = 'Idle') {
+  setTransferPulse(false);
   if (activeRecv) {
     if (activeRecv.native && isTauriDesktop) {
       tauriInvoke('stop_desktop_session').catch(() => {});

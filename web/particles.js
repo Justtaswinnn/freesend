@@ -1,0 +1,229 @@
+/**
+ * FreeSend — Antigravity-style Interactive Particle Field
+ * Weightless ink-colored dashes & dots on warm paper that swirl and repel
+ * smoothly around the cursor/touch pointer, with transfer-activity energy boost.
+ */
+
+const canvas = document.getElementById('particleCanvas');
+if (canvas) {
+  const ctx = canvas.getContext('2d');
+  const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  const PALETTE = [
+    'rgba(29, 78, 216, 0.42)',  // Cobalt ink
+    'rgba(21, 128, 61, 0.36)',  // Sage stamp ink
+    'rgba(180, 83, 9, 0.34)',   // Warm terracotta
+    'rgba(87, 83, 78, 0.28)',   // Graphite
+    'rgba(28, 25, 23, 0.24)',   // Deep charcoal
+  ];
+
+  let width = 0;
+  let height = 0;
+  let dpr = 1;
+  let particles = [];
+  let rafId = null;
+  let transferBoost = false;
+  let time = 0;
+
+  const pointer = {
+    x: -9999,
+    y: -9999,
+    vx: 0,
+    vy: 0,
+    active: false,
+    radius: 155,
+  };
+
+  class Particle {
+    constructor(x, y) {
+      this.homeX = x;
+      this.homeY = y;
+      this.x = x;
+      this.y = y;
+      this.vx = (Math.random() - 0.5) * 0.4;
+      this.vy = -0.15 - Math.random() * 0.35; // Antigravity upward drift
+      this.size = 1.6 + Math.random() * 2.4;
+      this.isDash = Math.random() > 0.32;
+      this.dashLen = 5 + Math.random() * 7;
+      this.angle = Math.random() * Math.PI * 2;
+      this.spin = (Math.random() - 0.5) * 0.015;
+      this.phase = Math.random() * Math.PI * 2;
+      this.color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+    }
+
+    update(dtScale) {
+      // Gentle antigravity buoyancy + organic curl drift
+      const speedMult = transferBoost ? 2.1 : 1.0;
+      const driftX = Math.sin(time * 0.0008 + this.phase) * 0.16 * speedMult;
+      const driftY = (-0.18 - Math.cos(time * 0.0007 + this.phase) * 0.1) * speedMult;
+
+      this.vx += driftX * 0.06 * dtScale;
+      this.vy += driftY * 0.06 * dtScale;
+
+      // Soft spring pull toward home X so distribution stays balanced across viewport
+      this.vx += (this.homeX - this.x) * 0.00065 * dtScale;
+
+      // Pointer repulsion + orbital tangential swirl (signature Antigravity feel)
+      if (pointer.active) {
+        const dx = this.x - pointer.x;
+        const dy = this.y - pointer.y;
+        const distSq = dx * dx + dy * dy;
+        const r = pointer.radius;
+        if (distSq < r * r && distSq > 0.01) {
+          const dist = Math.sqrt(distSq);
+          const falloff = (r - dist) / r;
+          const nx = dx / dist;
+          const ny = dy / dist;
+
+          // Radial push outward + gentle tangential swirl around cursor
+          const push = falloff * falloff * 1.45 * dtScale;
+          const swirl = falloff * 0.55 * dtScale;
+          this.vx += nx * push - ny * swirl + pointer.vx * falloff * 0.03;
+          this.vy += ny * push + nx * swirl + pointer.vy * falloff * 0.03;
+
+          // Align dashes tangentially near the cursor halo
+          const targetAngle = Math.atan2(ny, nx) + Math.PI / 2;
+          this.angle += (targetAngle - this.angle) * 0.12 * falloff;
+        }
+      }
+
+      // Smooth damping
+      this.vx *= 0.94;
+      this.vy *= 0.94;
+
+      this.x += this.vx * dtScale;
+      this.y += this.vy * dtScale;
+      this.angle += (this.spin + (this.vx + this.vy) * 0.01) * dtScale;
+
+      // Wrap vertically when drifting off top/bottom
+      if (this.y < -24) {
+        this.y = height + 24;
+        this.homeY = this.y;
+      } else if (this.y > height + 24) {
+        this.y = -24;
+        this.homeY = this.y;
+      }
+      if (this.x < -24) this.x = width + 24;
+      else if (this.x > width + 24) this.x = -24;
+    }
+
+    draw() {
+      ctx.fillStyle = this.color;
+      ctx.strokeStyle = this.color;
+      if (this.isDash) {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.angle);
+        ctx.lineWidth = Math.max(1.4, this.size * 0.68);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-this.dashLen * 0.5, 0);
+        ctx.lineTo(this.dashLen * 0.5, 0);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size * 0.72, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildParticles();
+  }
+
+  function buildParticles() {
+    const area = width * height;
+    const count = Math.max(36, Math.min(135, Math.floor(area / 11500)));
+    particles = [];
+    for (let i = 0; i < count; i++) {
+      particles.push(new Particle(Math.random() * width, Math.random() * height));
+    }
+  }
+
+  let lastFrame = performance.now();
+  function renderFrame(now) {
+    const dt = Math.min(34, now - lastFrame);
+    lastFrame = now;
+    time = now;
+    const dtScale = dt / 16.667;
+
+    ctx.clearRect(0, 0, width, height);
+    for (let i = 0; i < particles.length; i++) {
+      particles[i].update(dtScale);
+      particles[i].draw();
+    }
+
+    pointer.vx *= 0.85;
+    pointer.vy *= 0.85;
+    rafId = requestAnimationFrame(renderFrame);
+  }
+
+  function drawStatic() {
+    ctx.clearRect(0, 0, width, height);
+    for (let i = 0; i < particles.length; i++) {
+      particles[i].draw();
+    }
+  }
+
+  function start() {
+    stop();
+    if (reducedMotionQuery.matches) {
+      drawStatic();
+      return;
+    }
+    if (!document.hidden) {
+      lastFrame = performance.now();
+      rafId = requestAnimationFrame(renderFrame);
+    }
+  }
+
+  function stop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    resize();
+    if (reducedMotionQuery.matches) drawStatic();
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (pointer.active) {
+      pointer.vx = Math.max(-24, Math.min(24, e.clientX - pointer.x));
+      pointer.vy = Math.max(-24, Math.min(24, e.clientY - pointer.y));
+    }
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    pointer.active = true;
+  }, { passive: true });
+
+  window.addEventListener('pointerleave', () => {
+    pointer.active = false;
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stop();
+    else start();
+  });
+
+  reducedMotionQuery.addEventListener('change', start);
+
+  window.addEventListener('freesend:transfer-pulse', (e) => {
+    transferBoost = Boolean(e.detail?.active);
+  });
+
+  resize();
+  start();
+}
