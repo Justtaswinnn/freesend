@@ -38,11 +38,22 @@ const $ = (id) => document.getElementById(id);
 const els = {
   serverStatusPill: $('serverStatusPill'),
   serverStatusText: $('serverStatusText'),
+  pcAppLink: $('pcAppLink'),
+  checkUpdatesBtn: $('checkUpdatesBtn'),
   settingsBtn: $('settingsBtn'),
   settingsDrawer: $('settingsDrawer'),
   signalUrlInput: $('signalUrlInput'),
   deviceNameInput: $('deviceNameInput'),
   saveSettingsBtn: $('saveSettingsBtn'),
+  updateBanner: $('updateBanner'),
+  updateVersionBadge: $('updateVersionBadge'),
+  updateTitle: $('updateTitle'),
+  updateSubtitle: $('updateSubtitle'),
+  updateProgressWrap: $('updateProgressWrap'),
+  updateProgressFill: $('updateProgressFill'),
+  installUpdateBtn: $('installUpdateBtn'),
+  updateReleaseLink: $('updateReleaseLink'),
+  dismissUpdateBtn: $('dismissUpdateBtn'),
 
   tabs: document.querySelectorAll('.tab'),
   panels: {
@@ -1640,15 +1651,114 @@ els.qrImageInput.addEventListener('change', async () => {
   }
 });
 
+function isSafeGitHubReleaseUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    return u.protocol === 'https:' && u.hostname === 'github.com' && u.pathname.startsWith('/Justtaswinnn/freesend');
+  } catch {
+    return false;
+  }
+}
+
+let updateCheckInFlight = false;
+let updateInstallInFlight = false;
+
+async function checkForDesktopUpdates({ silent = false } = {}) {
+  if (!isTauriDesktop || updateCheckInFlight || updateInstallInFlight) return;
+  updateCheckInFlight = true;
+  if (els.checkUpdatesBtn) {
+    els.checkUpdatesBtn.disabled = true;
+    els.checkUpdatesBtn.textContent = 'Checking...';
+  }
+  try {
+    const res = await tauriInvoke('check_for_updates');
+    if (res.updateAvailable) {
+      els.updateVersionBadge.textContent = `v${res.currentVersion} → v${res.latestVersion}`;
+      els.updateTitle.textContent = `FreeSend v${res.latestVersion} is ready on GitHub`;
+      if (isSafeGitHubReleaseUrl(res.releaseUrl)) {
+        els.updateReleaseLink.href = res.releaseUrl;
+      }
+      if (res.canApplyAutomatically) {
+        const sizeLabel = res.assetSize ? ` (${formatBytes(res.assetSize)})` : '';
+        els.updateSubtitle.textContent = `SHA-256 verified release asset${sizeLabel}. Safe atomic update & restart.`;
+        els.installUpdateBtn.classList.remove('hidden');
+        els.installUpdateBtn.disabled = false;
+        els.installUpdateBtn.textContent = 'Update & Restart';
+      } else {
+        els.updateSubtitle.textContent = res.unavailableReason || 'Download the installer manually from GitHub Releases.';
+        els.installUpdateBtn.classList.add('hidden');
+      }
+      els.updateProgressWrap.classList.add('hidden');
+      els.updateProgressFill.style.width = '0%';
+      els.updateBanner.classList.remove('hidden');
+      if (!silent) toast(`Update v${res.latestVersion} available!`);
+    } else if (!silent) {
+      toast(`FreeSend v${res.currentVersion} is up to date ✓`);
+    }
+  } catch (err) {
+    if (!silent) toast(`Update check failed: ${err?.message || err}`);
+  } finally {
+    updateCheckInFlight = false;
+    if (els.checkUpdatesBtn) {
+      els.checkUpdatesBtn.disabled = false;
+      const ver = desktopInfo?.appVersion || '1.0.0';
+      els.checkUpdatesBtn.textContent = `v${ver} • Check Updates`;
+    }
+  }
+}
+
+async function startDesktopUpdateInstall() {
+  if (!isTauriDesktop || updateInstallInFlight) return;
+  updateInstallInFlight = true;
+  els.installUpdateBtn.disabled = true;
+  els.installUpdateBtn.textContent = 'Updating...';
+  els.dismissUpdateBtn.classList.add('hidden');
+  els.updateProgressWrap.classList.remove('hidden');
+  els.updateProgressFill.style.width = '4%';
+  els.updateSubtitle.textContent = 'Connecting securely to GitHub Releases...';
+  try {
+    await tauriInvoke('install_update');
+  } catch (err) {
+    toast(`Update failed: ${err?.message || err}`);
+    els.installUpdateBtn.disabled = false;
+    els.installUpdateBtn.textContent = 'Retry Update';
+    els.dismissUpdateBtn.classList.remove('hidden');
+    els.updateSubtitle.textContent = String(err?.message || err);
+  } finally {
+    updateInstallInFlight = false;
+  }
+}
+
+els.checkUpdatesBtn?.addEventListener('click', () => checkForDesktopUpdates({ silent: false }));
+els.installUpdateBtn?.addEventListener('click', () => startDesktopUpdateInstall());
+els.dismissUpdateBtn?.addEventListener('click', () => els.updateBanner?.classList.add('hidden'));
+
 async function initDesktopBridge() {
   if (!isTauriDesktop) return;
   try {
     desktopInfo = await tauriInvoke('get_platform_info');
+    if (els.pcAppLink) els.pcAppLink.classList.add('hidden');
+    if (els.checkUpdatesBtn) {
+      els.checkUpdatesBtn.classList.remove('hidden');
+      els.checkUpdatesBtn.textContent = `v${desktopInfo.appVersion || '1.0.0'} • Check Updates`;
+    }
     if (!localStorage.getItem(STORAGE_SETTINGS_KEY) && desktopInfo.deviceName) {
       settings.deviceName = desktopInfo.deviceName;
       els.deviceNameInput.value = settings.deviceName;
     }
     if (window.__TAURI__?.event?.listen) {
+      await window.__TAURI__.event.listen('freesend://update-event', ({ payload }) => {
+        if (!payload) return;
+        if (payload.kind === 'status' && payload.message) {
+          els.updateSubtitle.textContent = payload.message;
+        } else if (payload.kind === 'progress' && payload.totalBytes > 0) {
+          const pct = Math.min(100, (payload.downloadedBytes / payload.totalBytes) * 100);
+          els.updateProgressWrap.classList.remove('hidden');
+          els.updateProgressFill.style.width = `${pct.toFixed(1)}%`;
+          els.updateSubtitle.textContent = `Downloading & hashing (${pct.toFixed(1)}% • ${formatBytes(payload.downloadedBytes)} / ${formatBytes(payload.totalBytes)})`;
+        }
+      });
+
       await window.__TAURI__.event.listen('freesend://send-event', ({ payload }) => {
         if (!activeSendRoom || !activeSendRoom.native || !payload) return;
         if (payload.kind === 'peer-ready') {
@@ -1738,7 +1848,11 @@ async function initDesktopBridge() {
   } catch {}
 }
 
-initDesktopBridge();
+initDesktopBridge().then(() => {
+  if (isTauriDesktop) {
+    setTimeout(() => checkForDesktopUpdates({ silent: true }), 1800);
+  }
+});
 initServiceWorker();
 checkServerHealth();
 renderPairedAndHistory();

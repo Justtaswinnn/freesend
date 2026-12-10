@@ -32,7 +32,8 @@
           <span class="dot"></span>
           <span id="serverStatusText">Checking relay...</span>
         </div>
-        <a class="btn btn-ghost btn-sm nav-link-btn" href="https://github.com/Justtaswinnn/freesend/releases" target="_blank" rel="noopener noreferrer">PC App</a>
+        <a id="pcAppLink" class="btn btn-ghost btn-sm nav-link-btn" href="https://github.com/Justtaswinnn/freesend/releases" target="_blank" rel="noopener noreferrer">PC App</a>
+        <button id="checkUpdatesBtn" class="btn btn-secondary btn-sm hidden" type="button">Check Updates</button>
         <button id="settingsBtn" class="btn btn-secondary btn-sm" type="button">Relay Settings</button>
       </div>
     </header>
@@ -65,6 +66,26 @@
           <input id="signalUrlInput" type="text" class="input" placeholder="wss://your-host/ws" />
           <input id="deviceNameInput" type="text" class="input input-sm" placeholder="Your device name" />
           <button id="saveSettingsBtn" class="btn btn-primary btn-sm" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="updateBanner" class="card update-banner hidden" role="status" aria-live="polite">
+      <div class="update-banner-main">
+        <div class="update-banner-copy">
+          <div class="update-banner-title-row">
+            <span class="pill pill-accent" id="updateVersionBadge">UPDATE AVAILABLE</span>
+            <strong id="updateTitle">A new version of FreeSend is ready</strong>
+          </div>
+          <p id="updateSubtitle" class="hint">Published on GitHub Releases with SHA-256 verification.</p>
+          <div id="updateProgressWrap" class="progress-track update-progress hidden">
+            <div id="updateProgressFill" class="progress-fill"></div>
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <button id="installUpdateBtn" class="btn btn-primary btn-sm" type="button">Update &amp; Restart</button>
+          <a id="updateReleaseLink" class="btn btn-ghost btn-sm nav-link-btn" href="https://github.com/Justtaswinnn/freesend/releases" target="_blank" rel="noopener noreferrer">Release Notes</a>
+          <button id="dismissUpdateBtn" class="btn btn-ghost btn-sm" type="button">Later</button>
         </div>
       </div>
     </div>

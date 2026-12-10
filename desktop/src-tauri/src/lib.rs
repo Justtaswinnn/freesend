@@ -1,6 +1,7 @@
 mod crypto;
 mod protocol;
 mod transfer;
+mod updater;
 
 use std::sync::Arc;
 use serde::Serialize;
@@ -18,6 +19,7 @@ struct PlatformInfo {
     is_desktop: bool,
     downloads_dir: String,
     device_name: String,
+    app_version: String,
 }
 
 #[tauri::command]
@@ -33,6 +35,7 @@ fn get_platform_info() -> PlatformInfo {
         is_desktop: true,
         downloads_dir: downloads,
         device_name,
+        app_version: updater::current_app_version().to_string(),
     }
 }
 
@@ -132,8 +135,22 @@ async fn stop_desktop_session(manager: State<'_, Arc<DesktopSessionManager>>) ->
     Ok(())
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    updater::check_github_update().await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    manager: State<'_, Arc<DesktopSessionManager>>,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, manager.inner().clone()).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    updater::cleanup_old_binary();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(DesktopSessionManager::default()))
@@ -144,6 +161,8 @@ pub fn run() {
             start_desktop_receive,
             accept_desktop_receive,
             stop_desktop_session,
+            check_for_updates,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FreeSend desktop application");

@@ -1,10 +1,14 @@
-name: CI & Release
+name: CI & Auto-Release
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -20,9 +24,13 @@ jobs:
       - run: npm test
 
   test-and-release-desktop:
+    needs: test-node
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -31,26 +39,111 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
+      - name: Compute release SemVer and stamp manifests
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tag = "${{ github.ref_name }}"
+            $version = $tag.TrimStart('v', 'V')
+          } else {
+            git fetch --tags --force
+            $latestTag = git tag -l "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname | Select-Object -First 1
+            if ($latestTag -and $latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $major = [int]$Matches[1]
+              $minor = [int]$Matches[2]
+              $patch = [int]$Matches[3] + 1
+              $version = "$major.$minor.$patch"
+            } else {
+              $version = "1.0.${{ github.run_number }}"
+            }
+            $tag = "v$version"
+          }
+
+          Write-Host "Resolved release version=$version tag=$tag"
+
+          # Stamp package.json, tauri.conf.json, and Cargo.toml cleanly in runner workspace
+          node -e "
+            const fs = require('fs');
+            for (const f of ['package.json', 'desktop/src-tauri/tauri.conf.json']) {
+              const obj = JSON.parse(fs.readFileSync(f, 'utf8'));
+              obj.version = '$version';
+              fs.writeFileSync(f, JSON.stringify(obj, null, 2) + '\n');
+            }
+            let cargo = fs.readFileSync('desktop/src-tauri/Cargo.toml', 'utf8');
+            cargo = cargo.replace(/^version = \"[^\"]+\"/m, 'version = \"$version\"');
+            fs.writeFileSync('desktop/src-tauri/Cargo.toml', cargo);
+          "
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Prepare frontend bundle & run Rust tests
         run: |
           node desktop/prepare-dist.mjs
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Build and publish GitHub Release on version tags
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build and publish GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "FreeSend ${{ github.ref_name }}"
+          tagName: ${{ steps.ver.outputs.tag }}
+          releaseName: "FreeSend ${{ steps.ver.outputs.tag }}"
           releaseBody: |
-            ## FreeSend ${{ github.ref_name }}
+            ## FreeSend ${{ steps.ver.outputs.tag }}
 
             Free, unlimited, end-to-end encrypted P2P file & text transfer (no 1 GB cap).
 
-            ### Downloads
-            - **Windows (`.exe` / `.msi`):** Install or run the desktop app directly, then connect to your hosted FreeSend server or local `node server/server.js` to send multi-GB files to any mobile browser via QR code or link.
+            ### Auto-Update & Downloads
+            - Existing desktop installs automatically detect and apply this update via SHA-256 verified release manifest (`update-manifest.json`).
+            - **Windows Installer (`.exe` / `.msi`)** or standalone **`freesend-desktop-windows-x64.exe`** below.
           releaseDraft: false
           prerelease: false
+
+      - name: Generate SHA-256 update manifest and attach portable executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $staging = Join-Path $env:RUNNER_TEMP "freesend-release-assets"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+
+          $exeSrc = "desktop/src-tauri/target/release/freesend-desktop.exe"
+          $exeOut = Join-Path $staging "freesend-desktop-windows-x64.exe"
+          Copy-Item $exeSrc $exeOut -Force
+          $exeHash = (Get-FileHash $exeOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeSize = (Get-Item $exeOut).Length
+
+          $setupSrc = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $setupObj = $null
+          if ($setupSrc) {
+            $setupHash = (Get-FileHash $setupSrc.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $setupObj = @{
+              name = $setupSrc.Name
+              sha256 = $setupHash
+              size = $setupSrc.Length
+            }
+          }
+
+          $manifest = @{
+            version = $version
+            tag = $tag
+            releasedAt = (Get-Date).ToUniversalTime().ToString("o")
+            assets = @{
+              exe = @{
+                name = "freesend-desktop-windows-x64.exe"
+                sha256 = $exeHash
+                size = $exeSize
+              }
+              setup = $setupObj
+            }
+          }
+
+          $manifestPath = Join-Path $staging "update-manifest.json"
+          $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath $manifestPath -Encoding utf8
+
+          gh release upload "$tag" "$exeOut" "$manifestPath" --clobber

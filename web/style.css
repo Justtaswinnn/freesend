@@ -535,6 +535,24 @@ code {
 .settings-row { display: flex; flex-wrap: wrap; gap: 14px; justify-content: space-between; align-items: center; }
 .settings-controls { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; justify-content: flex-end; }
 
+.update-banner {
+  margin-bottom: 16px;
+  border-color: var(--accent);
+  background: linear-gradient(135deg, var(--surface) 0%, var(--accent-soft) 100%);
+  animation: cardReveal 0.3s var(--ease-paper) both;
+}
+.update-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+}
+.update-banner-copy { flex: 1 1 320px; min-width: 240px; }
+.update-banner-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 4px; }
+.update-banner-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.update-progress { margin-top: 8px; height: 8px; }
+
 .app-footer {
   margin-top: 24px;
   padding-top: 14px;
