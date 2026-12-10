@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -108,7 +109,7 @@ fn is_win_reserved(seg: &str) -> bool {
     )
 }
 
-fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
     let mut rel = PathBuf::new();
     for raw_seg in relative_path.replace('\\', "/").split('/') {
         let cleaned: String = raw_seg
@@ -155,7 +156,7 @@ fn validate_ws_url(url_str: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn hash_file_prefix(path: &Path, byte_count: u64) -> Result<Sha256, String> {
+pub(crate) async fn hash_file_prefix(path: &Path, byte_count: u64) -> Result<Sha256, String> {
     let mut hasher = Sha256::new();
     if byte_count == 0 {
         return Ok(hasher);
@@ -214,13 +215,39 @@ async fn read_tcp_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 #[derive(Default)]
 pub struct DesktopSessionManager {
-    pub active_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    pub active_cancels: Mutex<Vec<oneshot::Sender<()>>>,
     pub pending_accept: Mutex<Option<oneshot::Sender<String>>>,
+    active_tasks: AtomicUsize,
+}
+
+pub struct ActiveSessionGuard {
+    manager: Arc<DesktopSessionManager>,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.manager.active_tasks.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl DesktopSessionManager {
+    pub async fn register_task(self: &Arc<Self>) -> (oneshot::Receiver<()>, ActiveSessionGuard) {
+        self.active_tasks.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel::<()>();
+        self.active_cancels.lock().await.push(tx);
+        (rx, ActiveSessionGuard { manager: self.clone() })
+    }
+
+    pub async fn has_active_session(&self) -> bool {
+        self.active_tasks.load(Ordering::SeqCst) > 0
+    }
+
     pub async fn cancel_active(&self) {
-        if let Some(tx) = self.active_cancel.lock().await.take() {
+        let senders = {
+            let mut guard = self.active_cancels.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for tx in senders {
             let _ = tx.send(());
         }
         if let Some(tx) = self.pending_accept.lock().await.take() {
@@ -254,9 +281,7 @@ pub async fn run_desktop_send(
     multi_recipient: bool,
 ) -> Result<(), String> {
     validate_ws_url(&server_url)?;
-    manager.cancel_active().await;
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    *manager.active_cancel.lock().await = Some(cancel_tx);
+    let (mut cancel_rx, _session_guard) = manager.register_task().await;
 
     let room_id = derive_room_id(&join_code)?;
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
@@ -639,11 +664,121 @@ async fn stream_files_rust(
     Ok(())
 }
 
-struct OpenReceiveWriter {
-    writer: BufWriter<File>,
-    part_path: PathBuf,
-    final_path: PathBuf,
-    hasher: Sha256,
+pub(crate) struct OpenReceiveWriter {
+    pub(crate) writer: BufWriter<File>,
+    pub(crate) part_path: PathBuf,
+    pub(crate) final_path: PathBuf,
+    pub(crate) hasher: Sha256,
+}
+
+pub(crate) async fn prepare_resume_writers(
+    out_dir: &Path,
+    manifest: &[ManifestFile],
+    writers: &mut HashMap<u32, OpenReceiveWriter>,
+    file_received: &mut HashMap<u32, u64>,
+    received_total: &mut u64,
+) -> Result<HashMap<String, u64>, String> {
+    let mut offsets: HashMap<String, u64> = HashMap::new();
+    for (i, f) in manifest.iter().enumerate() {
+        let final_path = sanitize_output_path(out_dir, &f.relative_path)?;
+        let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
+        if let Ok(meta) = fs::metadata(&part_path).await {
+            if meta.is_file() && meta.len() > 0 && meta.len() < f.size {
+                let off = meta.len();
+                let hasher = hash_file_prefix(&part_path, off).await?;
+                let file = OpenOptions::new()
+                    .append(true)
+                    .open(&part_path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                writers.insert(
+                    i as u32,
+                    OpenReceiveWriter {
+                        writer: BufWriter::with_capacity(256 * 1024, file),
+                        part_path,
+                        final_path,
+                        hasher,
+                    },
+                );
+                file_received.insert(i as u32, off);
+                *received_total += off;
+                offsets.insert(i.to_string(), off);
+            }
+        }
+    }
+    Ok(offsets)
+}
+
+pub(crate) async fn finalize_received_file(
+    writers: &mut HashMap<u32, OpenReceiveWriter>,
+    file_received: &HashMap<u32, u64>,
+    manifest: &[ManifestFile],
+    idx: u32,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    if let Some(meta) = manifest.get(idx as usize) {
+        let actual_len = file_received.get(&idx).copied().unwrap_or(0);
+        if actual_len != meta.size {
+            return Err(format!("Size mismatch on {}", meta.relative_path));
+        }
+    }
+    if let Some(mut entry) = writers.remove(&idx) {
+        entry.writer.flush().await.map_err(|e| e.to_string())?;
+        drop(entry.writer);
+        if let Some(expected) = expected_sha256 {
+            let actual = hex::encode(entry.hasher.finalize());
+            if actual != expected {
+                return Err(format!("SHA-256 mismatch on {}", entry.final_path.display()));
+            }
+        }
+        fs::rename(&entry.part_path, &entry.final_path)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn write_received_chunk(
+    out_dir: &Path,
+    writers: &mut HashMap<u32, OpenReceiveWriter>,
+    file_received: &mut HashMap<u32, u64>,
+    received_total: &mut u64,
+    meta: &ManifestFile,
+    idx: u32,
+    offset: u64,
+    data: &[u8],
+) -> Result<u64, String> {
+    let expected_off = file_received.get(&idx).copied().unwrap_or(0);
+    if offset != expected_off || expected_off.saturating_add(data.len() as u64) > meta.size {
+        return Err("Invalid chunk offset or declared size exceeded".to_string());
+    }
+    if !writers.contains_key(&idx) {
+        let final_path = sanitize_output_path(out_dir, &meta.relative_path)?;
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        }
+        let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
+        let file = File::create(&part_path).await.map_err(|e| e.to_string())?;
+        writers.insert(
+            idx,
+            OpenReceiveWriter {
+                writer: BufWriter::with_capacity(256 * 1024, file),
+                part_path,
+                final_path,
+                hasher: Sha256::new(),
+            },
+        );
+    }
+
+    if let Some(entry) = writers.get_mut(&idx) {
+        entry.hasher.update(data);
+        entry.writer.write_all(data).await.map_err(|e| e.to_string())?;
+    }
+
+    let done = expected_off + data.len() as u64;
+    file_received.insert(idx, done);
+    *received_total += data.len() as u64;
+    Ok(done)
 }
 
 fn is_loopback_ws_url(url_str: &str) -> bool {
@@ -699,9 +834,7 @@ pub async fn run_desktop_receive(
     for extra in &candidate_urls {
         validate_ws_url(extra)?;
     }
-    manager.cancel_active().await;
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    *manager.active_cancel.lock().await = Some(cancel_tx);
+    let (mut cancel_rx, _session_guard) = manager.register_task().await;
 
     let join_code = format_join_code(&code_or_url);
     let room_id = derive_room_id(&join_code)?;
@@ -903,27 +1036,14 @@ pub async fn run_desktop_receive(
                                 fs::create_dir_all(&out_dir).await.map_err(|e| e.to_string())?;
 
                                 // Detect partial .freesend-part files for cross-reconnect resume
-                                let mut offsets: HashMap<String, u64> = HashMap::new();
-                                for (i, f) in manifest.iter().enumerate() {
-                                    let final_path = sanitize_output_path(&out_dir, &f.relative_path)?;
-                                    let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
-                                    if let Ok(meta) = fs::metadata(&part_path).await {
-                                        if meta.is_file() && meta.len() > 0 && meta.len() < f.size {
-                                            let off = meta.len();
-                                            let hasher = hash_file_prefix(&part_path, off).await?;
-                                            let file = OpenOptions::new().append(true).open(&part_path).await.map_err(|e| e.to_string())?;
-                                            writers.insert(i as u32, OpenReceiveWriter {
-                                                writer: BufWriter::new(file),
-                                                part_path,
-                                                final_path,
-                                                hasher,
-                                            });
-                                            file_received.insert(i as u32, off);
-                                            received_total += off;
-                                            offsets.insert(i.to_string(), off);
-                                        }
-                                    }
-                                }
+                                let offsets = prepare_resume_writers(
+                                    &out_dir,
+                                    &manifest,
+                                    &mut writers,
+                                    &mut file_received,
+                                    &mut received_total,
+                                )
+                                .await?;
 
                                 started = Instant::now();
                                 manifest_accepted = true;
@@ -934,30 +1054,20 @@ pub async fn run_desktop_receive(
                             } else if kind == "file-done" {
                                 if !manifest_accepted { continue; }
                                 let idx = ctrl.get("fileIndex").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                if let Some(meta) = manifest.get(idx as usize) {
-                                    let actual_len = file_received.get(&idx).copied().unwrap_or(0);
-                                    if actual_len != meta.size {
-                                        let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                            "kind": "error",
-                                            "message": format!("Size mismatch on {}", meta.relative_path)
-                                        }));
-                                        break;
-                                    }
-                                }
-                                if let Some(mut entry) = writers.remove(&idx) {
-                                    entry.writer.flush().await.map_err(|e| e.to_string())?;
-                                    drop(entry.writer);
-                                    if let Some(expected) = ctrl.get("sha256").and_then(|v| v.as_str()) {
-                                        let actual = hex::encode(entry.hasher.finalize());
-                                        if actual != expected {
-                                            let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                                "kind": "error",
-                                                "message": format!("SHA-256 mismatch on {}", entry.final_path.display())
-                                            }));
-                                            break;
-                                        }
-                                    }
-                                    fs::rename(&entry.part_path, &entry.final_path).await.map_err(|e| e.to_string())?;
+                                if let Err(msg) = finalize_received_file(
+                                    &mut writers,
+                                    &file_received,
+                                    &manifest,
+                                    idx,
+                                    ctrl.get("sha256").and_then(|v| v.as_str()),
+                                )
+                                .await
+                                {
+                                    let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                        "kind": "error",
+                                        "message": msg
+                                    }));
+                                    break;
                                 }
                                 let acked = file_received.get(&idx).copied().unwrap_or(0);
                                 let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, acked, &[])?;
@@ -978,37 +1088,27 @@ pub async fn run_desktop_receive(
                             if !manifest_accepted { continue; }
                             let idx = dec.meta_a;
                             let Some(meta) = manifest.get(idx as usize) else { continue; };
-                            let expected_off = file_received.get(&idx).copied().unwrap_or(0);
-                            if dec.meta_b != expected_off || expected_off.saturating_add(dec.plaintext.len() as u64) > meta.size {
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                    "kind": "error",
-                                    "message": "Invalid chunk offset or declared size exceeded"
-                                }));
-                                break;
-                            }
-                            if !writers.contains_key(&idx) {
-                                let final_path = sanitize_output_path(&out_dir, &meta.relative_path)?;
-                                if let Some(parent) = final_path.parent() {
-                                    fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+                            let done = match write_received_chunk(
+                                &out_dir,
+                                &mut writers,
+                                &mut file_received,
+                                &mut received_total,
+                                meta,
+                                idx,
+                                dec.meta_b,
+                                &dec.plaintext,
+                            )
+                            .await
+                            {
+                                Ok(d) => d,
+                                Err(msg) => {
+                                    let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                        "kind": "error",
+                                        "message": msg
+                                    }));
+                                    break;
                                 }
-                                let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
-                                let file = File::create(&part_path).await.map_err(|e| e.to_string())?;
-                                writers.insert(idx, OpenReceiveWriter {
-                                    writer: BufWriter::with_capacity(256 * 1024, file),
-                                    part_path,
-                                    final_path,
-                                    hasher: Sha256::new(),
-                                });
-                            }
-
-                            if let Some(entry) = writers.get_mut(&idx) {
-                                entry.hasher.update(&dec.plaintext);
-                                entry.writer.write_all(&dec.plaintext).await.map_err(|e| e.to_string())?;
-                            }
-
-                            let done = file_received.get(&idx).copied().unwrap_or(0) + dec.plaintext.len() as u64;
-                            file_received.insert(idx, done);
-                            received_total += dec.plaintext.len() as u64;
+                            };
 
                             let since_ack = chunks_since_ack.get(&idx).copied().unwrap_or(0) + 1;
                             if since_ack >= ACK_INTERVAL_CHUNKS {

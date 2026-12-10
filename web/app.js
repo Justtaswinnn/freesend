@@ -202,13 +202,27 @@ function getShareSignalUrl() {
   }
 }
 
-function resolveSignalCandidatesFromInput(rawInput, fallbackUrl) {
+function parseP2pLinkOrCode(rawInput, fallbackUrl) {
   const trimmed = String(rawInput || '').trim();
   const candidates = [];
-  if (/^https?:\/\//i.test(trimmed)) {
+  let primary = fallbackUrl;
+  let p2pTicket = null;
+  let explicitCode = null;
+
+  if (/^(freesend|https?):\/\//i.test(trimmed)) {
     try {
-      const u = new URL(trimmed);
-      if (u.host && !u.username && !u.password) {
+      const normalizedForUrl = trimmed.startsWith('freesend://')
+        ? `https://${trimmed.slice('freesend://'.length)}`
+        : trimmed;
+      const u = new URL(normalizedForUrl);
+      const hashParams = new URLSearchParams(u.hash.replace(/^#/, ''));
+      const ticketParam = u.searchParams.get('ticket') || u.searchParams.get('p2p') || hashParams.get('ticket') || hashParams.get('p2p');
+      if (ticketParam && /^endpoint[a-z0-9]+$/i.test(ticketParam.trim())) {
+        p2pTicket = ticketParam.trim().toLowerCase();
+      }
+      explicitCode = u.searchParams.get('code') || u.searchParams.get('join') || hashParams.get('code') || hashParams.get('join');
+
+      if (/^https?:\/\//i.test(trimmed) && u.host && !u.username && !u.password) {
         const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
         const override = u.searchParams.get('signal');
         const lanParam = u.searchParams.get('lan');
@@ -218,14 +232,17 @@ function resolveSignalCandidatesFromInput(rawInput, fallbackUrl) {
         if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
           candidates.push(override);
         }
-        candidates.push(`${wsProto}//${u.host}/ws`);
-        return { primary: `${wsProto}//${u.host}/ws`, candidates };
+        primary = `${wsProto}//${u.host}/ws`;
+        candidates.push(primary);
       }
     } catch {
-      // Fallback to configured signalUrl
+      // Fallback to raw code handling
     }
   }
-  return { primary: fallbackUrl, candidates: [fallbackUrl] };
+
+  if (candidates.length === 0) candidates.push(primary);
+  const cleanCode = normalizeJoinCode(explicitCode || trimmed);
+  return { cleanCode, p2pTicket, primary, candidates };
 }
 
 function guessDeviceName() {
@@ -889,21 +906,13 @@ els.startShareBtn.addEventListener('click', async () => {
       els.startShareBtn.classList.add('hidden');
       els.stopShareBtn.classList.remove('hidden');
       els.sendRoomModeBadge.classList.remove('hidden');
-      els.sendRoomModeBadge.textContent = multiRecipient ? 'Multi-Recipient (up to 25)' : '1-to-1 Private';
+      els.sendRoomModeBadge.textContent = multiRecipient ? 'Multi-Recipient (up to 25)' : 'PC-to-PC Private P2P';
       els.sendRoomModeBadge.className = multiRecipient ? 'pill pill-accent' : 'pill pill-success';
       els.shareCodeDisplay.textContent = joinCode;
       els.shareLinkInput.value = shareUrl;
       els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${getShareSignalUrl()}`;
-      renderQrToCanvas(els.qrCanvas, shareUrl, { scale: 5, margin: 3, darkColor: '#1c1917', lightColor: '#fcfaf5' });
-      const wan = desktopInfo.wanInfo;
-      if (wan?.status === 'open' && wan.externalIp && wan.externalPort) {
-        els.sendPeerStatus.textContent = `Direct Internet Ready (UPnP ${wan.externalIp}:${wan.externalPort}) — waiting for recipient...`;
-      } else if (wan?.message) {
-        els.sendPeerStatus.textContent = `LAN Ready (${desktopInfo.lanIp || '127.0.0.1'}:${desktopInfo.embeddedPort || 3000}) — ${wan.message}`;
-      } else {
-        els.sendPeerStatus.textContent = 'Rust Engine ready — waiting for mobile/PC recipient...';
-      }
-      activeSendRoom = { native: true, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
+      els.sendPeerStatus.textContent = 'Binding P2P QUIC NAT hole-punching + LAN relay...';
+      activeSendRoom = { native: true, joinCode, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
     } catch (err) {
       toast(`Desktop send failed: ${err}`);
     }
@@ -1293,32 +1302,33 @@ async function createStreamWriter(fileMeta, { dirHandle, resumeFileHandle, resum
 }
 
 async function connectReceiver(rawInput) {
-  const normalized = normalizeJoinCode(rawInput);
+  const parsed = parseP2pLinkOrCode(rawInput, settings.signalUrl);
+  const normalized = parsed.cleanCode;
   if (!normalized) {
-    toast('Enter a valid join code or share link.');
+    toast('Enter a valid P2P share link or join code.');
     return;
   }
 
   stopReceiving('Reconnecting...');
   const joinCode = formatJoinCode(normalized);
-  els.joinCodeInput.value = joinCode;
+  els.joinCodeInput.value = parsed.p2pTicket ? `freesend://p2p?code=${joinCode}&ticket=${parsed.p2pTicket}` : joinCode;
   els.joinBtn.disabled = true;
   els.disconnectRecvBtn.classList.remove('hidden');
-  els.recvStatusPill.textContent = 'Connecting...';
+  els.recvStatusPill.textContent = parsed.p2pTicket ? 'Hole-punching P2P...' : 'Connecting...';
   els.recvSecurityBox.classList.add('hidden');
   els.recvManifestBox.classList.add('hidden');
   els.recvEmptyState.classList.remove('hidden');
   els.recvTextBox.classList.add('hidden');
 
-  const resolvedSignal = resolveSignalCandidatesFromInput(rawInput, settings.signalUrl);
-  const targetSignalUrl = resolvedSignal.primary;
+  const targetSignalUrl = parsed.primary;
 
   if (isTauriDesktop) {
     activeRecv = { native: true, manifest: [], totalBytes: 0, link: { peerName: 'Sender', safetyCode: null } };
     try {
       await tauriInvoke('start_desktop_receive', {
         serverUrl: targetSignalUrl,
-        candidateUrls: resolvedSignal.candidates,
+        candidateUrls: parsed.candidates,
+        p2pTicket: parsed.p2pTicket,
         codeOrUrl: joinCode,
         outDir: desktopInfo.downloadsDir || '.',
         deviceName: settings.deviceName,
@@ -1850,6 +1860,9 @@ async function initDesktopBridge() {
       }
     }
     if (els.pcAppLink) els.pcAppLink.classList.add('hidden');
+    if (els.qrCanvas) els.qrCanvas.classList.add('hidden');
+    if (els.scanQrBtn) els.scanQrBtn.classList.add('hidden');
+    if (els.qrImageInput?.parentElement) els.qrImageInput.parentElement.classList.add('hidden');
     if (els.checkUpdatesBtn) {
       els.checkUpdatesBtn.classList.remove('hidden');
       els.checkUpdatesBtn.textContent = `v${desktopInfo.appVersion || '1.0.0'} • Check Updates`;
@@ -1881,7 +1894,13 @@ async function initDesktopBridge() {
 
       await window.__TAURI__.event.listen('freesend://send-event', ({ payload }) => {
         if (!activeSendRoom || !activeSendRoom.native || !payload) return;
-        if (payload.kind === 'peer-ready') {
+        if (payload.kind === 'p2p-ticket' && payload.ticket) {
+          const code = activeSendRoom.joinCode || els.shareCodeDisplay.textContent;
+          els.shareLinkInput.value = `freesend://p2p?code=${code}&ticket=${payload.ticket}`;
+          els.sendPeerStatus.textContent = 'Direct P2P NAT Hole-Punching Ready (Wi-Fi + Internet) — share link above';
+        } else if (payload.kind === 'p2p-status' && payload.message) {
+          els.sendPeerStatus.textContent = `LAN Ready (P2P notice: ${payload.message})`;
+        } else if (payload.kind === 'peer-ready') {
           activeSendRoom.peers.set(payload.peerId, {
             id: payload.peerId,
             sentBytes: 0,
@@ -1923,7 +1942,7 @@ async function initDesktopBridge() {
           els.recvSecurityBox.classList.remove('hidden');
           els.recvPeerName.textContent = payload.peerName;
           els.recvSafetyCode.textContent = payload.safetyCode;
-          els.recvTransportBadge.textContent = 'Rust E2EE Engine';
+          els.recvTransportBadge.textContent = payload.transport || 'Rust E2EE Engine';
           els.recvTransportBadge.className = 'pill pill-success';
           els.recvStatusPill.textContent = 'Waiting for manifest...';
         } else if (payload.kind === 'manifest') {
@@ -1944,6 +1963,11 @@ async function initDesktopBridge() {
             els.recvManifestList.innerHTML = activeRecv.manifest
               .map((f) => `<li class="file-item"><span class="file-item-name">${escapeHtml(f.relativePath || f.name)}</span><span class="file-item-size">${formatBytes(f.size)}</span></li>`)
               .join('');
+          } else if (payload.text) {
+            els.recvStatusPill.textContent = 'Encrypted Text Received ✓';
+            els.joinBtn.disabled = false;
+            els.disconnectRecvBtn.classList.add('hidden');
+            toast('Encrypted text delivered & verified!');
           }
         } else if (payload.kind === 'progress') {
           const pct = payload.totalBytes > 0 ? Math.min(100, (payload.receivedBytes / payload.totalBytes) * 100) : 100;
@@ -1958,10 +1982,20 @@ async function initDesktopBridge() {
           els.recvProgressLabel.textContent = `Saved to ${payload.outDir}!`;
           els.recvProgressPct.textContent = '100%';
           els.recvProgressFill.style.width = '100%';
+          els.joinBtn.disabled = false;
+          els.disconnectRecvBtn.classList.add('hidden');
+          addHistoryEntry({
+            direction: 'receive',
+            summary: `${activeRecv.manifest.length} file(s) from ${activeRecv.link?.peerName || 'Sender'}`,
+            bytes: payload.totalBytes ?? activeRecv.totalBytes ?? 0,
+            transport: els.recvTransportBadge.textContent || 'P2P QUIC',
+          });
           toast('Transfer complete & SHA-256 verified!');
         } else if (payload.kind === 'error') {
           toast(payload.message);
           els.recvStatusPill.textContent = 'Error';
+          els.joinBtn.disabled = false;
+          els.disconnectRecvBtn.classList.add('hidden');
         }
       });
     }

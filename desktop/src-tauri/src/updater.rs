@@ -892,7 +892,7 @@ pub async fn download_and_install_update(
     app: AppHandle,
     manager: Arc<DesktopSessionManager>,
 ) -> Result<(), String> {
-    if manager.active_cancel.lock().await.is_some() {
+    if manager.has_active_session().await {
         return Err(
             "Cannot install an update while a transfer session is active. Stop the session first."
                 .to_string(),
@@ -964,7 +964,7 @@ pub async fn download_and_install_update(
         serde_json::json!({ "kind": "status", "message": "SHA-256 verified ✓ Applying update..." }),
     );
 
-    if manager.active_cancel.lock().await.is_some() {
+    if manager.has_active_session().await {
         let _ = fs::remove_file(&temp_file).await;
         return Err("Transfer started during download; aborted restart safely.".to_string());
     }

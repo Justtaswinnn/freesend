@@ -1,5 +1,6 @@
 mod crypto;
 mod embedded_server;
+mod p2p_iroh;
 mod protocol;
 mod transfer;
 mod updater;
@@ -135,27 +136,48 @@ async fn start_desktop_send(
     if files.is_empty() && text.as_deref().unwrap_or("").trim().is_empty() {
         return Err("Select at least one file/folder or enter text".to_string());
     }
+    manager.cancel_active().await;
+
     let join_code = generate_join_code(code_length.max(8));
-    let code_clone = join_code.clone();
-    let mgr = manager.inner().clone();
-    let app_clone = app.clone();
+    let ws_code = join_code.clone();
+    let iroh_code = join_code.clone();
+    let ws_mgr = manager.inner().clone();
+    let iroh_mgr = manager.inner().clone();
+    let ws_app = app.clone();
+    let iroh_app = app.clone();
+    let iroh_device = device_name.clone();
+    let iroh_files = files.clone();
+    let iroh_text = text.clone();
 
     tokio::spawn(async move {
-        if let Err(err) = run_desktop_send(
-            app_clone.clone(),
-            mgr,
+        let _ = run_desktop_send(
+            ws_app,
+            ws_mgr,
             server_url,
-            code_clone,
+            ws_code,
             device_name,
             files,
             text,
             multi_recipient,
         )
+        .await;
+    });
+
+    tokio::spawn(async move {
+        if let Err(err) = p2p_iroh::run_iroh_send(
+            iroh_app.clone(),
+            iroh_mgr,
+            iroh_code,
+            iroh_device,
+            iroh_files,
+            iroh_text,
+            multi_recipient,
+        )
         .await
         {
-            let _ = app_clone.emit(
+            let _ = iroh_app.emit(
                 "freesend://send-event",
-                serde_json::json!({ "kind": "error", "message": err }),
+                serde_json::json!({ "kind": "p2p-status", "message": err }),
             );
         }
     });
@@ -169,24 +191,38 @@ async fn start_desktop_receive(
     manager: State<'_, Arc<DesktopSessionManager>>,
     server_url: String,
     candidate_urls: Option<Vec<String>>,
+    p2p_ticket: Option<String>,
     code_or_url: String,
     out_dir: String,
     device_name: String,
 ) -> Result<(), String> {
+    manager.cancel_active().await;
     let mgr = manager.inner().clone();
     let app_clone = app.clone();
     tokio::spawn(async move {
-        if let Err(err) = run_desktop_receive(
-            app_clone.clone(),
-            mgr,
-            server_url,
-            candidate_urls.unwrap_or_default(),
-            code_or_url,
-            out_dir,
-            device_name,
-        )
-        .await
-        {
+        let res = if let Some(ticket) = p2p_ticket.filter(|t| !t.trim().is_empty()) {
+            p2p_iroh::run_iroh_receive(
+                app_clone.clone(),
+                mgr,
+                ticket,
+                code_or_url,
+                out_dir,
+                device_name,
+            )
+            .await
+        } else {
+            run_desktop_receive(
+                app_clone.clone(),
+                mgr,
+                server_url,
+                candidate_urls.unwrap_or_default(),
+                code_or_url,
+                out_dir,
+                device_name,
+            )
+            .await
+        };
+        if let Err(err) = res {
             let _ = app_clone.emit(
                 "freesend://recv-event",
                 serde_json::json!({ "kind": "error", "message": err }),
