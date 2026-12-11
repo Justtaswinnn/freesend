@@ -121,9 +121,11 @@
               <p class="drop-title">Drag &amp; drop files or folders here</p>
               <p class="drop-sub">Streamed individually preserving folder hierarchy — zero full-file RAM buffering</p>
               <div class="drop-buttons">
+                <button id="pickBrowseBtn" class="btn btn-primary hidden" type="button">Select Files &amp; Folders</button>
                 <button id="pickFilesBtn" class="btn btn-primary" type="button">Select Files</button>
                 <button id="pickFolderBtn" class="btn btn-secondary" type="button">Select Folder</button>
               </div>
+              <p class="drop-micro-hint" id="dropMicroHint">Tip: Drag &amp; drop mixed files or whole folders here, or use <strong>Select Folder</strong> to pick entire folders.</p>
               <input id="fileInput" type="file" multiple hidden />
               <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
             </div>
@@ -342,16 +344,16 @@
 
       <!-- THEMES & CUSTOMIZATION PANEL -->
       <section id="tab-themes" class="panel hidden">
-        <div class="grid-two">
+        <div class="grid-two themes-studio-grid">
           <div class="card">
             <div class="card-header">
               <div class="card-title-group">
                 <span class="step-tag">APPEARANCE</span>
-                <h2>Theme Presets</h2>
+                <h2>Theme Presets &amp; Profiles</h2>
               </div>
               <button id="resetThemeBtn" class="btn btn-ghost btn-xs" type="button">Reset Default</button>
             </div>
-            <p class="hint">Pick an instant visual studio preset — updates surface ink, paper texture, typography, and interactive particles together.</p>
+            <p class="hint">Pick an instant visual studio preset or create, save, and share your own custom FreeSend theme profile.</p>
 
             <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="Theme presets">
               <button type="button" class="theme-card active" data-theme-preset="paper">
@@ -413,6 +415,70 @@
                 <strong>Monochrome Ink</strong>
                 <span class="theme-card-sub">High-contrast Swiss minimal</span>
               </button>
+
+              <button type="button" class="theme-card" data-theme-preset="cyber">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-cyber-bg"></span>
+                  <span class="swatch-dot swatch-cyber-ink"></span>
+                  <span class="swatch-dot swatch-cyber-accent"></span>
+                </span>
+                <strong>Cyber Neon</strong>
+                <span class="theme-card-sub">Carbon grid &amp; electric mint</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="frost">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-frost-bg"></span>
+                  <span class="swatch-dot swatch-frost-ink"></span>
+                  <span class="swatch-dot swatch-frost-accent"></span>
+                </span>
+                <strong>Frosted Glass</strong>
+                <span class="theme-card-sub">Translucent ice &amp; soft blur</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="nord">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-nord-bg"></span>
+                  <span class="swatch-dot swatch-nord-ink"></span>
+                  <span class="swatch-dot swatch-nord-accent"></span>
+                </span>
+                <strong>Nordic Slate</strong>
+                <span class="theme-card-sub">Arctic blue &amp; frost cyan</span>
+              </button>
+
+              <button type="button" class="theme-card" data-theme-preset="retro">
+                <span class="theme-swatch-row">
+                  <span class="swatch-dot swatch-retro-bg"></span>
+                  <span class="swatch-dot swatch-retro-ink"></span>
+                  <span class="swatch-dot swatch-retro-accent"></span>
+                </span>
+                <strong>Amber Terminal</strong>
+                <span class="theme-card-sub">Warm phosphor &amp; sharp mono</span>
+              </button>
+            </div>
+
+            <div class="custom-control-group saved-themes-box">
+              <div class="saved-themes-head">
+                <span class="field-label">My Saved Themes</span>
+                <div class="saved-themes-io">
+                  <button id="exportThemeBtn" class="btn btn-ghost btn-xs" type="button">Export JSON</button>
+                  <button id="toggleImportThemeBtn" class="btn btn-ghost btn-xs" type="button">Import JSON</button>
+                </div>
+              </div>
+              <div class="save-theme-row">
+                <input id="saveThemeNameInput" class="input input-sm" type="text" maxlength="40" placeholder="Name your custom theme..." />
+                <button id="saveThemeBtn" class="btn btn-secondary btn-sm" type="button">Save Look</button>
+              </div>
+              <div id="themeImportDrawer" class="theme-import-drawer hidden">
+                <textarea id="themeImportInput" class="textarea" rows="3" placeholder="Paste exported FreeSend theme JSON here..."></textarea>
+                <div class="theme-import-actions">
+                  <button id="applyImportThemeBtn" class="btn btn-primary btn-xs" type="button">Apply Imported Theme</button>
+                  <button id="cancelImportThemeBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
+                </div>
+              </div>
+              <div id="savedThemesList" class="saved-themes-list">
+                <p class="hint">No saved custom themes yet.</p>
+              </div>
             </div>
           </div>
 
@@ -420,16 +486,44 @@
             <div class="card-header">
               <div class="card-title-group">
                 <span class="step-tag">CUSTOMIZE</span>
-                <h2>Colors, Surface &amp; Particles</h2>
+                <h2>Colors, Surface, Typography &amp; Particles</h2>
               </div>
-              <span id="activeThemePill" class="pill pill-accent">Warm Paper</span>
+              <div class="theme-header-pills">
+                <span id="contrastHealthPill" class="pill pill-success">Contrast OK</span>
+                <span id="activeThemePill" class="pill pill-accent">Warm Paper</span>
+              </div>
             </div>
 
             <div class="customizer-stack">
               <div class="custom-control-group">
-                <label class="field-label" for="customAccentPicker">Accent Color</label>
-                <div class="accent-picker-row">
-                  <input id="customAccentPicker" class="color-picker-input" type="color" value="#1d4ed8" aria-label="Pick custom accent color" />
+                <div class="custom-group-head">
+                  <span class="field-label">Full Palette Overrides</span>
+                  <button id="clearCustomAccentBtn" class="btn btn-ghost btn-xs" type="button">Reset Colors</button>
+                </div>
+                <div class="palette-pickers-grid">
+                  <label class="palette-picker-cell">
+                    <span>Accent</span>
+                    <input id="customAccentPicker" class="color-picker-input" type="color" value="#1d4ed8" aria-label="Custom accent color" />
+                  </label>
+                  <label class="palette-picker-cell">
+                    <span>Success</span>
+                    <input id="customSuccessPicker" class="color-picker-input" type="color" value="#15803d" aria-label="Custom success color" />
+                  </label>
+                  <label class="palette-picker-cell">
+                    <span>Canvas</span>
+                    <input id="customBgPicker" class="color-picker-input" type="color" value="#f3ede2" aria-label="Custom background color" />
+                  </label>
+                  <label class="palette-picker-cell">
+                    <span>Surface</span>
+                    <input id="customSurfacePicker" class="color-picker-input" type="color" value="#fcfaf5" aria-label="Custom card surface color" />
+                  </label>
+                  <label class="palette-picker-cell">
+                    <span>Ink / Text</span>
+                    <input id="customInkPicker" class="color-picker-input" type="color" value="#1c1917" aria-label="Custom ink text color" />
+                  </label>
+                </div>
+                <div class="accent-picker-row accent-swatches-bar">
+                  <span class="hint">Quick Accent:</span>
                   <div class="accent-quick-swatches">
                     <button type="button" class="accent-chip accent-chip-cobalt" data-accent-color="#1d4ed8" title="Cobalt"></button>
                     <button type="button" class="accent-chip accent-chip-emerald" data-accent-color="#059669" title="Emerald"></button>
@@ -437,8 +531,9 @@
                     <button type="button" class="accent-chip accent-chip-coral" data-accent-color="#e11d48" title="Coral"></button>
                     <button type="button" class="accent-chip accent-chip-amber" data-accent-color="#d97706" title="Amber"></button>
                     <button type="button" class="accent-chip accent-chip-cyan" data-accent-color="#0891b2" title="Cyan"></button>
+                    <button type="button" class="accent-chip accent-chip-lime" data-accent-color="#65a30d" title="Lime"></button>
+                    <button type="button" class="accent-chip accent-chip-magenta" data-accent-color="#db2777" title="Magenta"></button>
                   </div>
-                  <button id="clearCustomAccentBtn" class="btn btn-ghost btn-xs" type="button">Preset Color</button>
                 </div>
               </div>
 
@@ -448,52 +543,170 @@
                   <select id="themePatternSelect" class="select">
                     <option value="dots">Dotted Paper</option>
                     <option value="grid">Blueprint Grid</option>
+                    <option value="crosshatch">Drafting Crosshatch</option>
+                    <option value="aura">Ambient Radial Aura</option>
                     <option value="clean">Clean Solid</option>
                   </select>
                 </div>
-                <div>
-                  <label class="field-label" for="themeFontSelect">Heading Typography</label>
-                  <select id="themeFontSelect" class="select">
-                    <option value="editorial">Editorial Serif</option>
-                    <option value="modern">Modern Sans</option>
-                    <option value="mono">Technical Mono</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="custom-grid-two">
                 <div>
                   <label class="field-label" for="themeReliefSelect">Surface Style</label>
                   <select id="themeReliefSelect" class="select">
                     <option value="paper">Crisp Stamp Shadow</option>
                     <option value="soft">Soft Glass Elevation</option>
+                    <option value="glass">Translucent Frosted Glass</option>
                     <option value="flat">Clean Minimal Border</option>
-                  </select>
-                </div>
-                <div>
-                  <label class="field-label" for="particleStyleSelect">Particle Motif</label>
-                  <select id="particleStyleSelect" class="select">
-                    <option value="dashes">Antigravity Dashes &amp; Dots</option>
-                    <option value="orbs">Floating Soft Orbs</option>
-                    <option value="sparks">Fine Ink Sparks</option>
                   </select>
                 </div>
               </div>
 
               <div class="custom-grid-two">
                 <div>
-                  <label class="field-label" for="particleDensitySelect">Particle Density</label>
-                  <select id="particleDensitySelect" class="select">
-                    <option value="low">Subtle (Low)</option>
-                    <option value="balanced">Balanced (Default)</option>
-                    <option value="rich">Lush (High)</option>
+                  <label class="field-label" for="themeFontSelect">Heading Typography</label>
+                  <select id="themeFontSelect" class="select">
+                    <option value="editorial">Editorial Serif</option>
+                    <option value="modern">Modern Sans</option>
+                    <option value="rounded">Soft Rounded</option>
+                    <option value="mono">Technical Mono</option>
                   </select>
                 </div>
-                <div class="particle-toggle-cell">
-                  <label class="checkbox-label">
+                <div>
+                  <label class="field-label" for="themeBodyFontSelect">Body Typography</label>
+                  <select id="themeBodyFontSelect" class="select">
+                    <option value="sans">Clean UI Sans</option>
+                    <option value="serif">Book Serif</option>
+                    <option value="mono">Terminal Monospace</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="custom-grid-two">
+                <div>
+                  <label class="field-label" for="themeBorderSelect">Border Weight</label>
+                  <select id="themeBorderSelect" class="select">
+                    <option value="thin">Hairline (1px)</option>
+                    <option value="medium">Crisp Paper (1.5px)</option>
+                    <option value="bold">Heavy Ink (2.5px)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="themeWidthSelect">Workspace Width</label>
+                  <select id="themeWidthSelect" class="select">
+                    <option value="compact">Focused (960px)</option>
+                    <option value="standard">Balanced (1120px)</option>
+                    <option value="wide">Widescreen (1360px)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="custom-sliders-grid">
+                <label class="slider-control">
+                  <span class="slider-label-row">
+                    <span>Corner Radius</span>
+                    <strong id="themeRadiusVal">10px</strong>
+                  </span>
+                  <input id="themeRadiusRange" type="range" min="0" max="22" step="1" value="10" />
+                </label>
+                <label class="slider-control">
+                  <span class="slider-label-row">
+                    <span>Surface Opacity</span>
+                    <strong id="themeGlassOpacityVal">92%</strong>
+                  </span>
+                  <input id="themeGlassOpacityRange" type="range" min="55" max="100" step="1" value="92" />
+                </label>
+                <label class="slider-control">
+                  <span class="slider-label-row">
+                    <span>Glass Backdrop Blur</span>
+                    <strong id="themeBlurVal">4px</strong>
+                  </span>
+                  <input id="themeBlurRange" type="range" min="0" max="22" step="1" value="4" />
+                </label>
+                <label class="slider-control">
+                  <span class="slider-label-row">
+                    <span>Texture Intensity</span>
+                    <strong id="themePatternOpacityVal">100%</strong>
+                  </span>
+                  <input id="themePatternOpacityRange" type="range" min="20" max="180" step="5" value="100" />
+                </label>
+              </div>
+
+              <div class="custom-control-group">
+                <div class="custom-group-head">
+                  <span class="field-label">Antigravity Particle Field</span>
+                  <label class="checkbox-label compact-check">
                     <input id="particlesEnabledCheckbox" type="checkbox" checked />
-                    <span>Interactive Cursor Particles</span>
+                    <span>Enabled</span>
                   </label>
+                </div>
+
+                <div class="custom-grid-two">
+                  <div>
+                    <label class="field-label" for="particleStyleSelect">Particle Motif</label>
+                    <select id="particleStyleSelect" class="select">
+                      <option value="dashes">Antigravity Dashes &amp; Dots</option>
+                      <option value="orbs">Floating Soft Orbs</option>
+                      <option value="sparks">Fine Ink Sparks</option>
+                      <option value="constellation">Constellation Links</option>
+                      <option value="confetti">Geometric Confetti</option>
+                      <option value="snow">Calm Ambient Snow</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="particleModeSelect">Cursor Interaction</label>
+                    <select id="particleModeSelect" class="select">
+                      <option value="repel">Swirl &amp; Repel</option>
+                      <option value="attract">Magnetic Orbit</option>
+                      <option value="ambient">Ambient Drift Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="custom-grid-two particle-row-gap">
+                  <div>
+                    <label class="field-label" for="particleDensitySelect">Particle Density</label>
+                    <select id="particleDensitySelect" class="select">
+                      <option value="low">Subtle (Low)</option>
+                      <option value="balanced">Balanced (Default)</option>
+                      <option value="rich">Lush (High)</option>
+                      <option value="dense">Starfield (Dense)</option>
+                    </select>
+                  </div>
+                  <div class="particle-tint-cell">
+                    <label class="checkbox-label compact-check">
+                      <input id="customParticleColorCheckbox" type="checkbox" />
+                      <span>Custom Tint</span>
+                    </label>
+                    <input id="customParticleColorPicker" class="color-picker-input" type="color" value="#1d4ed8" aria-label="Custom particle color" />
+                  </div>
+                </div>
+
+                <div class="custom-sliders-grid particle-row-gap">
+                  <label class="slider-control">
+                    <span class="slider-label-row">
+                      <span>Drift Speed</span>
+                      <strong id="particleSpeedVal">1.0x</strong>
+                    </span>
+                    <input id="particleSpeedRange" type="range" min="20" max="250" step="10" value="100" />
+                  </label>
+                  <label class="slider-control">
+                    <span class="slider-label-row">
+                      <span>Particle Size</span>
+                      <strong id="particleScaleVal">1.0x</strong>
+                    </span>
+                    <input id="particleScaleRange" type="range" min="60" max="200" step="10" value="100" />
+                  </label>
+                  <label class="slider-control">
+                    <span class="slider-label-row">
+                      <span>Cursor Radius</span>
+                      <strong id="particleRadiusVal">155px</strong>
+                    </span>
+                    <input id="particleRadiusRange" type="range" min="60" max="260" step="5" value="155" />
+                  </label>
+                  <div class="particle-toggle-cell">
+                    <label class="checkbox-label">
+                      <input id="reducedMotionCheckbox" type="checkbox" />
+                      <span>Calm Mode (Minimal UI Motion)</span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>
@@ -501,6 +714,58 @@
         </div>
       </section>
     </main>
+
+    <!-- UNIFIED MIXED FILES & FOLDERS PICKER MODAL (DESKTOP) -->
+    <div id="pickerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pickerModalTitle">
+      <div class="card modal-card picker-modal-card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <span class="step-tag">PICKER</span>
+            <h2 id="pickerModalTitle">Select Files &amp; Whole Folders</h2>
+          </div>
+          <button id="pickerCloseBtn" class="btn btn-ghost btn-xs" type="button" aria-label="Close picker">✕</button>
+        </div>
+        <p class="hint">Click any folder or file to select it (folders stay whole without opening). Use <strong>Open →</strong> or double-click a folder to look inside.</p>
+
+        <div class="picker-toolbar">
+          <button id="pickerUpBtn" class="btn btn-secondary btn-sm" type="button" title="Go to parent folder">↑ Up</button>
+          <input id="pickerPathInput" class="input input-sm picker-path-input" type="text" aria-label="Current folder path" />
+          <button id="pickerGoPathBtn" class="btn btn-secondary btn-sm" type="button">Go</button>
+          <input id="pickerSearchInput" class="input input-sm picker-search-input" type="search" placeholder="Filter visible items..." aria-label="Filter items" />
+        </div>
+
+        <div class="picker-workspace">
+          <aside class="picker-sidebar">
+            <div class="picker-sidebar-title">Quick Places</div>
+            <div id="pickerQuickPlaces" class="picker-places-list"></div>
+            <div class="picker-native-fallbacks">
+              <div class="picker-sidebar-title">System Explorer</div>
+              <button id="pickerOsFilesBtn" class="btn btn-ghost btn-xs picker-fallback-btn" type="button">Windows File Dialog...</button>
+              <button id="pickerOsFoldersBtn" class="btn btn-ghost btn-xs picker-fallback-btn" type="button">Windows Folder Dialog...</button>
+            </div>
+          </aside>
+
+          <div class="picker-main">
+            <div class="picker-list-bar">
+              <span id="pickerDirStatus" class="hint">Loading...</span>
+              <div class="picker-list-bar-actions">
+                <button id="pickerSelectAllBtn" class="btn btn-ghost btn-xs" type="button">Select All Visible</button>
+                <button id="pickerClearSelBtn" class="btn btn-ghost btn-xs" type="button">Clear Selection</button>
+              </div>
+            </div>
+            <ul id="pickerEntriesList" class="picker-entries-list"></ul>
+          </div>
+        </div>
+
+        <div class="picker-footer">
+          <span id="pickerSelectionSummary" class="picker-selection-summary">0 folders, 0 files selected</span>
+          <div class="picker-footer-actions">
+            <button id="pickerCancelBtn" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="pickerConfirmBtn" class="btn btn-primary" type="button" disabled>Add Selected</button>
+          </div>
+        </div>
+      </div>
+    </div>
 
     <footer class="app-footer">
       <span>FreeSend • Zero cloud storage, ephemeral SHA-256 room rendezvous, AES-256-GCM end-to-end encryption.</span>

@@ -67,10 +67,28 @@ const els = {
 
   // Send
   dropZone: $('dropZone'),
+  pickBrowseBtn: $('pickBrowseBtn'),
   pickFilesBtn: $('pickFilesBtn'),
   pickFolderBtn: $('pickFolderBtn'),
+  dropMicroHint: $('dropMicroHint'),
   fileInput: $('fileInput'),
   folderInput: $('folderInput'),
+  pickerModal: $('pickerModal'),
+  pickerCloseBtn: $('pickerCloseBtn'),
+  pickerUpBtn: $('pickerUpBtn'),
+  pickerPathInput: $('pickerPathInput'),
+  pickerGoPathBtn: $('pickerGoPathBtn'),
+  pickerSearchInput: $('pickerSearchInput'),
+  pickerQuickPlaces: $('pickerQuickPlaces'),
+  pickerOsFilesBtn: $('pickerOsFilesBtn'),
+  pickerOsFoldersBtn: $('pickerOsFoldersBtn'),
+  pickerDirStatus: $('pickerDirStatus'),
+  pickerSelectAllBtn: $('pickerSelectAllBtn'),
+  pickerClearSelBtn: $('pickerClearSelBtn'),
+  pickerEntriesList: $('pickerEntriesList'),
+  pickerSelectionSummary: $('pickerSelectionSummary'),
+  pickerCancelBtn: $('pickerCancelBtn'),
+  pickerConfirmBtn: $('pickerConfirmBtn'),
   selectedFilesWrap: $('selectedFilesWrap'),
   selectedSummary: $('selectedSummary'),
   selectedFilesList: $('selectedFilesList'),
@@ -136,16 +154,51 @@ const els = {
   historyList: $('historyList'),
   clearHistoryBtn: $('clearHistoryBtn'),
   resetThemeBtn: $('resetThemeBtn'),
+  contrastHealthPill: $('contrastHealthPill'),
   activeThemePill: $('activeThemePill'),
   themePresetCards: document.querySelectorAll('[data-theme-preset]'),
+  saveThemeNameInput: $('saveThemeNameInput'),
+  saveThemeBtn: $('saveThemeBtn'),
+  savedThemesList: $('savedThemesList'),
+  exportThemeBtn: $('exportThemeBtn'),
+  toggleImportThemeBtn: $('toggleImportThemeBtn'),
+  themeImportDrawer: $('themeImportDrawer'),
+  themeImportInput: $('themeImportInput'),
+  applyImportThemeBtn: $('applyImportThemeBtn'),
+  cancelImportThemeBtn: $('cancelImportThemeBtn'),
   customAccentPicker: $('customAccentPicker'),
+  customSuccessPicker: $('customSuccessPicker'),
+  customBgPicker: $('customBgPicker'),
+  customSurfacePicker: $('customSurfacePicker'),
+  customInkPicker: $('customInkPicker'),
   accentChips: document.querySelectorAll('[data-accent-color]'),
   clearCustomAccentBtn: $('clearCustomAccentBtn'),
   themePatternSelect: $('themePatternSelect'),
-  themeFontSelect: $('themeFontSelect'),
   themeReliefSelect: $('themeReliefSelect'),
+  themeFontSelect: $('themeFontSelect'),
+  themeBodyFontSelect: $('themeBodyFontSelect'),
+  themeBorderSelect: $('themeBorderSelect'),
+  themeWidthSelect: $('themeWidthSelect'),
+  themeRadiusRange: $('themeRadiusRange'),
+  themeRadiusVal: $('themeRadiusVal'),
+  themeGlassOpacityRange: $('themeGlassOpacityRange'),
+  themeGlassOpacityVal: $('themeGlassOpacityVal'),
+  themeBlurRange: $('themeBlurRange'),
+  themeBlurVal: $('themeBlurVal'),
+  themePatternOpacityRange: $('themePatternOpacityRange'),
+  themePatternOpacityVal: $('themePatternOpacityVal'),
   particleStyleSelect: $('particleStyleSelect'),
+  particleModeSelect: $('particleModeSelect'),
   particleDensitySelect: $('particleDensitySelect'),
+  customParticleColorCheckbox: $('customParticleColorCheckbox'),
+  customParticleColorPicker: $('customParticleColorPicker'),
+  particleSpeedRange: $('particleSpeedRange'),
+  particleSpeedVal: $('particleSpeedVal'),
+  particleScaleRange: $('particleScaleRange'),
+  particleScaleVal: $('particleScaleVal'),
+  particleRadiusRange: $('particleRadiusRange'),
+  particleRadiusVal: $('particleRadiusVal'),
+  reducedMotionCheckbox: $('reducedMotionCheckbox'),
   particlesEnabledCheckbox: $('particlesEnabledCheckbox'),
   toastContainer: $('toastContainer'),
 };
@@ -317,21 +370,21 @@ function renderPairedAndHistory() {
   const trusted = readJsonList(STORAGE_TRUSTED_KEY);
   els.trustedDevicesList.innerHTML = trusted.length
     ? trusted
-        .map(
-          (p) =>
-            `<li class="file-item"><span class="file-item-name"><strong>${escapeHtml(p.name)}</strong> • SAS <code>${escapeHtml(p.safetyCode)}</code></span><span class="file-item-size">${new Date(p.pairedAt).toLocaleDateString()}</span></li>`
-        )
-        .join('')
+      .map(
+        (p) =>
+          `<li class="file-item"><span class="file-item-name"><strong>${escapeHtml(p.name)}</strong> • SAS <code>${escapeHtml(p.safetyCode)}</code></span><span class="file-item-size">${new Date(p.pairedAt).toLocaleDateString()}</span></li>`
+      )
+      .join('')
     : '<li class="file-item"><span class="file-item-name">No trusted devices paired yet.</span></li>';
 
   const history = readJsonList(STORAGE_HISTORY_KEY);
   els.historyList.innerHTML = history.length
     ? history
-        .map(
-          (h) =>
-            `<li class="file-item"><span class="file-item-name">${h.direction === 'send' ? '↑ Sent' : '↓ Received'}: ${escapeHtml(h.summary)}</span><span class="file-item-size">${formatBytes(h.bytes)} • ${escapeHtml(h.transport)}</span></li>`
-        )
-        .join('')
+      .map(
+        (h) =>
+          `<li class="file-item"><span class="file-item-name">${h.direction === 'send' ? '↑ Sent' : '↓ Received'}: ${escapeHtml(h.summary)}</span><span class="file-item-size">${formatBytes(h.bytes)} • ${escapeHtml(h.transport)}</span></li>`
+      )
+      .join('')
     : '<li class="file-item"><span class="file-item-name">No local transfers recorded yet.</span></li>';
 }
 
@@ -460,11 +513,46 @@ els.clearHistoryBtn.addEventListener('click', () => {
 // ---------- Selected Files ----------
 let selectedFiles = [];
 
+function normalizeNativePathKey(p) {
+  return String(p || '').replace(/\//g, '\\').toLowerCase();
+}
+
 function addFiles(fileList) {
-  for (const f of Array.from(fileList || [])) {
-    selectedFiles.push({ file: f, relativePath: f.webkitRelativePath || f.name });
+  const seen = new Set(
+    selectedFiles.map((item) => item.nativePath ? normalizeNativePathKey(item.nativePath) : item.relativePath)
+  );
+  for (const item of Array.from(fileList || [])) {
+    const file = item?.file || item;
+    const rel = item?.relativePath || file.webkitRelativePath || file.name;
+    if (!file || !rel) continue;
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    selectedFiles.push({ file, relativePath: rel });
   }
   renderSelectedFiles();
+}
+
+function addDesktopFileEntries(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return 0;
+  const seen = new Set(
+    selectedFiles.map((item) => item.nativePath ? normalizeNativePathKey(item.nativePath) : item.relativePath)
+  );
+  let added = 0;
+  for (const e of list) {
+    if (!e?.fullPath) continue;
+    const key = normalizeNativePathKey(e.fullPath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    selectedFiles.push({
+      file: { name: e.name, size: Number(e.size) || 0, type: 'application/octet-stream' },
+      relativePath: e.relativePath || e.name,
+      nativePath: e.fullPath,
+    });
+    added++;
+  }
+  if (added > 0) renderSelectedFiles();
+  return added;
 }
 
 function renderSelectedFiles() {
@@ -475,14 +563,27 @@ function renderSelectedFiles() {
   }
   els.selectedFilesWrap.classList.remove('hidden');
   const totalBytes = selectedFiles.reduce((sum, item) => sum + item.file.size, 0);
-  els.selectedSummary.textContent = `${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'} (${formatBytes(totalBytes)})`;
-  els.selectedFilesList.innerHTML = selectedFiles
-    .slice(0, 100)
+  const topFolders = new Set();
+  for (const item of selectedFiles) {
+    const rel = String(item.relativePath || '');
+    const slash = rel.indexOf('/');
+    if (slash > 0) topFolders.add(rel.slice(0, slash));
+  }
+  const folderHint = topFolders.size > 0 ? ` across ${topFolders.size} folder${topFolders.size === 1 ? '' : 's'}` : '';
+  els.selectedSummary.textContent = `${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}${folderHint} (${formatBytes(totalBytes)})`;
+
+  const visibleItems = selectedFiles.slice(0, 100);
+  let html = visibleItems
     .map(
       (item, idx) =>
         `<li class="file-item"><span class="file-item-name" title="${escapeHtml(item.relativePath)}">${escapeHtml(item.relativePath)}</span><span class="file-item-size">${formatBytes(item.file.size)}</span><button class="btn btn-ghost btn-xs" data-remove="${idx}" type="button">✕</button></li>`
     )
     .join('');
+  if (selectedFiles.length > visibleItems.length) {
+    const remaining = selectedFiles.length - visibleItems.length;
+    html += `<li class="file-item"><span class="file-item-name">+ ${remaining} more file${remaining === 1 ? '' : 's'} queued</span><span class="file-item-size">Ready</span></li>`;
+  }
+  els.selectedFilesList.innerHTML = html;
 }
 
 els.selectedFilesList.addEventListener('click', (e) => {
@@ -497,21 +598,237 @@ els.clearFilesBtn.addEventListener('click', () => {
   renderSelectedFiles();
 });
 
+async function pickNativeDialog({ directory }) {
+  if (!isTauriDesktop || !window.__TAURI__?.dialog?.open) return;
+  const picked = await window.__TAURI__.dialog.open({
+    multiple: true,
+    directory: Boolean(directory),
+    title: directory
+      ? 'Select Whole Folder(s) — highlight folder & press Select Folder'
+      : 'Select Files to Send',
+  });
+  const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+  if (paths.length === 0) return;
+  const entries = await tauriInvoke('inspect_local_paths', { paths });
+  const added = addDesktopFileEntries(entries);
+  if (added === 0 && directory) {
+    toast('Selected folder(s) contain no files to transfer.');
+  }
+}
+
+// Unified mixed Files & Folders Picker (Desktop)
+const pickerState = {
+  currentPath: '',
+  parentPath: null,
+  items: [],
+  quickPlaces: [],
+  searchQuery: '',
+  selectedMap: new Map(), // normalizedKey -> { path, name, isDir, size }
+  isOpen: false,
+  loading: false,
+};
+
+function renderPickerSelectionSummary() {
+  let folderCount = 0;
+  let fileCount = 0;
+  for (const item of pickerState.selectedMap.values()) {
+    if (item.isDir) folderCount++;
+    else fileCount++;
+  }
+  const parts = [];
+  if (folderCount > 0) parts.push(`${folderCount} folder${folderCount === 1 ? '' : 's'}`);
+  if (fileCount > 0) parts.push(`${fileCount} file${fileCount === 1 ? '' : 's'}`);
+  els.pickerSelectionSummary.textContent =
+    parts.length > 0 ? `${parts.join(', ')} selected` : '0 folders, 0 files selected';
+  els.pickerConfirmBtn.disabled = pickerState.selectedMap.size === 0 || pickerState.loading;
+}
+
+function getFilteredPickerItems() {
+  const q = pickerState.searchQuery.trim().toLowerCase();
+  if (!q) return pickerState.items;
+  return pickerState.items.filter((item) => item.name.toLowerCase().includes(q));
+}
+
+function renderPickerQuickPlaces() {
+  if (!els.pickerQuickPlaces) return;
+  const curKey = normalizeNativePathKey(pickerState.currentPath);
+  els.pickerQuickPlaces.innerHTML = pickerState.quickPlaces
+    .map((p) => {
+      const active = curKey && curKey === normalizeNativePathKey(p.path);
+      const prefix = p.kind === 'drive' ? 'DRV' : 'DIR';
+      return `<button type="button" class="picker-place-btn${active ? ' active' : ''}" data-place-path="${escapeHtml(p.path)}" title="${escapeHtml(p.path)}">[${prefix}] ${escapeHtml(p.label)}</button>`;
+    })
+    .join('');
+}
+
+function renderPickerEntries() {
+  if (!els.pickerEntriesList) return;
+  const filtered = getFilteredPickerItems();
+  if (filtered.length === 0) {
+    els.pickerEntriesList.innerHTML = `<li class="empty-state">${pickerState.items.length === 0 ? 'This folder is empty.' : 'No items match your filter.'}</li>`;
+  } else {
+    els.pickerEntriesList.innerHTML = filtered
+      .map((item) => {
+        const key = normalizeNativePathKey(item.path);
+        const selected = pickerState.selectedMap.has(key);
+        return `<li class="picker-entry-row${selected ? ' selected' : ''}" data-entry-path="${escapeHtml(item.path)}">
+          <input class="picker-entry-check" type="checkbox" ${selected ? 'checked' : ''} aria-label="Select ${escapeHtml(item.name)}" />
+          <span class="picker-entry-kind${item.isDir ? ' dir' : ''}">${item.isDir ? 'FOLDER' : 'FILE'}</span>
+          <span class="picker-entry-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+          <span class="picker-entry-size">${item.isDir ? 'Whole folder' : formatBytes(item.size)}</span>
+          ${item.isDir ? `<button type="button" class="btn btn-ghost btn-xs picker-entry-open-btn" data-open-dir="${escapeHtml(item.path)}">Open →</button>` : ''}
+        </li>`;
+      })
+      .join('');
+  }
+  renderPickerSelectionSummary();
+}
+
+async function loadPickerDirectory(targetPath = null) {
+  pickerState.loading = true;
+  els.pickerDirStatus.textContent = 'Reading folder...';
+  renderPickerSelectionSummary();
+  try {
+    const listing = await tauriInvoke('list_directory_entries', { dirPath: targetPath || null });
+    pickerState.currentPath = listing.currentPath || '';
+    pickerState.parentPath = listing.parentPath || null;
+    pickerState.items = Array.isArray(listing.items) ? listing.items : [];
+    els.pickerPathInput.value = pickerState.currentPath;
+    els.pickerUpBtn.disabled = !pickerState.parentPath;
+    const suffix = listing.truncated ? ' (first 2,500 items shown)' : '';
+    els.pickerDirStatus.textContent = `${pickerState.items.length} item${pickerState.items.length === 1 ? '' : 's'}${suffix}`;
+    renderPickerQuickPlaces();
+    renderPickerEntries();
+  } catch (err) {
+    toast(err?.message || String(err));
+    els.pickerDirStatus.textContent = 'Could not read folder';
+  } finally {
+    pickerState.loading = false;
+    renderPickerSelectionSummary();
+  }
+}
+
+async function openUnifiedPicker() {
+  if (!isTauriDesktop) {
+    els.fileInput.click();
+    return;
+  }
+  pickerState.isOpen = true;
+  pickerState.searchQuery = '';
+  els.pickerSearchInput.value = '';
+  els.pickerModal.classList.remove('hidden');
+  try {
+    if (pickerState.quickPlaces.length === 0) {
+      pickerState.quickPlaces = await tauriInvoke('get_quick_places');
+    }
+  } catch { }
+  await loadPickerDirectory(pickerState.currentPath || desktopInfo.downloadsDir || null);
+}
+
+function closeUnifiedPicker() {
+  pickerState.isOpen = false;
+  els.pickerModal?.classList.add('hidden');
+}
+
+function togglePickerEntry(pathStr) {
+  const item = pickerState.items.find((x) => x.path === pathStr);
+  if (!item) return;
+  const key = normalizeNativePathKey(item.path);
+  if (pickerState.selectedMap.has(key)) {
+    pickerState.selectedMap.delete(key);
+  } else {
+    pickerState.selectedMap.set(key, item);
+  }
+  renderPickerEntries();
+}
+
+els.pickBrowseBtn?.addEventListener('click', openUnifiedPicker);
+els.pickerCloseBtn?.addEventListener('click', closeUnifiedPicker);
+els.pickerCancelBtn?.addEventListener('click', closeUnifiedPicker);
+els.pickerModal?.addEventListener('click', (e) => {
+  if (e.target === els.pickerModal) closeUnifiedPicker();
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && pickerState.isOpen) closeUnifiedPicker();
+});
+els.pickerUpBtn?.addEventListener('click', () => {
+  if (pickerState.parentPath) loadPickerDirectory(pickerState.parentPath);
+});
+els.pickerGoPathBtn?.addEventListener('click', () => {
+  loadPickerDirectory(els.pickerPathInput.value.trim());
+});
+els.pickerPathInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') loadPickerDirectory(els.pickerPathInput.value.trim());
+});
+els.pickerSearchInput?.addEventListener('input', (e) => {
+  pickerState.searchQuery = e.target.value;
+  renderPickerEntries();
+});
+els.pickerQuickPlaces?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-place-path]');
+  if (btn) loadPickerDirectory(btn.dataset.placePath);
+});
+els.pickerEntriesList?.addEventListener('click', (e) => {
+  const openBtn = e.target.closest('[data-open-dir]');
+  if (openBtn) {
+    loadPickerDirectory(openBtn.dataset.openDir);
+    return;
+  }
+  const row = e.target.closest('[data-entry-path]');
+  if (row) togglePickerEntry(row.dataset.entryPath);
+});
+els.pickerEntriesList?.addEventListener('dblclick', (e) => {
+  const row = e.target.closest('[data-entry-path]');
+  if (!row || e.target.closest('.picker-entry-check')) return;
+  const item = pickerState.items.find((x) => x.path === row.dataset.entryPath);
+  if (item?.isDir) {
+    loadPickerDirectory(item.path);
+  }
+});
+els.pickerSelectAllBtn?.addEventListener('click', () => {
+  for (const item of getFilteredPickerItems()) {
+    pickerState.selectedMap.set(normalizeNativePathKey(item.path), item);
+  }
+  renderPickerEntries();
+});
+els.pickerClearSelBtn?.addEventListener('click', () => {
+  pickerState.selectedMap.clear();
+  renderPickerEntries();
+});
+els.pickerConfirmBtn?.addEventListener('click', async () => {
+  const paths = Array.from(pickerState.selectedMap.values()).map((x) => x.path);
+  if (paths.length === 0) return;
+  els.pickerConfirmBtn.disabled = true;
+  els.pickerConfirmBtn.textContent = 'Scanning folders...';
+  try {
+    const entries = await tauriInvoke('inspect_local_paths', { paths });
+    const added = addDesktopFileEntries(entries);
+    pickerState.selectedMap.clear();
+    closeUnifiedPicker();
+    if (added > 0) {
+      toast(`Added ${added} file${added === 1 ? '' : 's'} to queue`);
+    } else {
+      toast('Selected folders contained no files to queue.');
+    }
+  } catch (err) {
+    toast(err?.message || String(err));
+  } finally {
+    els.pickerConfirmBtn.textContent = 'Add Selected';
+    renderPickerSelectionSummary();
+  }
+});
+els.pickerOsFilesBtn?.addEventListener('click', async () => {
+  closeUnifiedPicker();
+  await pickNativeDialog({ directory: false });
+});
+els.pickerOsFoldersBtn?.addEventListener('click', async () => {
+  closeUnifiedPicker();
+  await pickNativeDialog({ directory: true });
+});
+
 els.pickFilesBtn.addEventListener('click', async () => {
   if (isTauriDesktop && window.__TAURI__?.dialog?.open) {
-    const picked = await window.__TAURI__.dialog.open({ multiple: true, directory: false });
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-    if (paths.length > 0) {
-      const entries = await tauriInvoke('inspect_local_paths', { paths });
-      for (const e of entries) {
-        selectedFiles.push({
-          file: { name: e.name, size: e.size, type: 'application/octet-stream' },
-          relativePath: e.relativePath,
-          nativePath: e.fullPath,
-        });
-      }
-      renderSelectedFiles();
-    }
+    await pickNativeDialog({ directory: false });
     return;
   }
   els.fileInput.click();
@@ -519,19 +836,7 @@ els.pickFilesBtn.addEventListener('click', async () => {
 
 els.pickFolderBtn.addEventListener('click', async () => {
   if (isTauriDesktop && window.__TAURI__?.dialog?.open) {
-    const picked = await window.__TAURI__.dialog.open({ multiple: true, directory: true });
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-    if (paths.length > 0) {
-      const entries = await tauriInvoke('inspect_local_paths', { paths });
-      for (const e of entries) {
-        selectedFiles.push({
-          file: { name: e.name, size: e.size, type: 'application/octet-stream' },
-          relativePath: e.relativePath,
-          nativePath: e.fullPath,
-        });
-      }
-      renderSelectedFiles();
-    }
+    await pickNativeDialog({ directory: true });
     return;
   }
   els.folderInput.click();
@@ -544,14 +849,51 @@ els.folderInput.addEventListener('change', () => {
   addFiles(els.folderInput.files);
   els.folderInput.value = '';
 });
+
+async function readBrowserEntryRecursive(entry, prefix = '') {
+  if (!entry) return [];
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+    const rel = prefix ? `${prefix}/${file.name}` : file.name;
+    return [{ file, relativePath: rel }];
+  }
+  if (entry.isDirectory) {
+    const dirReader = entry.createReader();
+    const collected = [];
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    while (true) {
+      const batch = await new Promise((resolve, reject) => dirReader.readEntries(resolve, reject));
+      if (!batch || batch.length === 0) break;
+      for (const child of batch) {
+        const sub = await readBrowserEntryRecursive(child, nextPrefix);
+        for (const item of sub) collected.push(item);
+      }
+    }
+    return collected;
+  }
+  return [];
+}
+
 els.dropZone.addEventListener('dragover', (e) => {
   e.preventDefault();
   els.dropZone.classList.add('drag-over');
 });
 els.dropZone.addEventListener('dragleave', () => els.dropZone.classList.remove('drag-over'));
-els.dropZone.addEventListener('drop', (e) => {
+els.dropZone.addEventListener('drop', async (e) => {
   e.preventDefault();
   els.dropZone.classList.remove('drag-over');
+  if (isTauriDesktop) return;
+  const items = Array.from(e.dataTransfer?.items || []);
+  const entries = items.map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
+  if (entries.length > 0) {
+    const resolved = [];
+    for (const entry of entries) {
+      const nested = await readBrowserEntryRecursive(entry, '');
+      for (const item of nested) resolved.push(item);
+    }
+    addFiles(resolved);
+    return;
+  }
   if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
 });
 
@@ -660,7 +1002,7 @@ class PeerLink {
     if (msg.type === 'ice' && msg.candidate && this.pc) {
       try {
         await this.pc.addIceCandidate(msg.candidate);
-      } catch {}
+      } catch { }
       return;
     }
 
@@ -733,7 +1075,7 @@ class PeerLink {
       this.webrtcTimer = null;
     }
     if (mode === 'relay' && this.pc) {
-      try { this.pc.close(); } catch {}
+      try { this.pc.close(); } catch { }
       this.pc = null;
       this.dc = null;
     }
@@ -839,8 +1181,8 @@ class PeerLink {
     if (this.closed) return;
     this.closed = true;
     if (this.webrtcTimer) clearTimeout(this.webrtcTimer);
-    try { this.dc?.close(); } catch {}
-    try { this.pc?.close(); } catch {}
+    try { this.dc?.close(); } catch { }
+    try { this.pc?.close(); } catch { }
     this.onClose?.(reason);
   }
 }
@@ -882,7 +1224,7 @@ els.sendPeersList.addEventListener('click', async (e) => {
   const peerState = activeSendRoom.peers.get(btn.dataset.peerPause);
   if (!peerState) return;
   peerState.paused = !peerState.paused;
-  await peerState.link.sendControl({ kind: peerState.paused ? 'pause' : 'resume' }).catch(() => {});
+  await peerState.link.sendControl({ kind: peerState.paused ? 'pause' : 'resume' }).catch(() => { });
   renderSendPeers(activeSendRoom);
 });
 
@@ -905,7 +1247,7 @@ els.startShareBtn.addEventListener('click', async () => {
         if (isLoopbackHost(cur.hostname)) {
           desktopInfo.wanInfo = await tauriInvoke('ensure_wan_port');
         }
-      } catch {}
+      } catch { }
 
       const joinCode = await tauriInvoke('start_desktop_send', {
         serverUrl: settings.signalUrl,
@@ -1185,12 +1527,12 @@ function stopSendingRoom(reason = 'Stopped') {
   setTransferPulse(false);
   if (activeSendRoom) {
     if (activeSendRoom.native && isTauriDesktop) {
-      tauriInvoke('stop_desktop_session').catch(() => {});
+      tauriInvoke('stop_desktop_session').catch(() => { });
     }
     activeSendRoom.closed = true;
     for (const p of activeSendRoom.peers.values()) p.link?.destroy?.(reason);
     activeSendRoom.peers.clear();
-    try { activeSendRoom.ws?.close(); } catch {}
+    try { activeSendRoom.ws?.close(); } catch { }
     activeSendRoom = null;
   }
   els.startShareBtn.classList.remove('hidden');
@@ -1457,7 +1799,7 @@ async function connectReceiver(rawInput) {
           await link.sendAck(msg.fileIndex, state.fileReceived.get(msg.fileIndex) || 0);
         } else if (msg.kind === 'transfer-complete') {
           setTransferPulse(false);
-          await link.sendControl({ kind: 'transfer-ack' }).catch(() => {});
+          await link.sendControl({ kind: 'transfer-ack' }).catch(() => { });
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
           els.recvProgressLabel.textContent = 'Saved & SHA-256 verified!';
           els.recvProgressPct.textContent = '100%';
@@ -1687,7 +2029,7 @@ els.resumeFileBtn.addEventListener('click', async () => {
 });
 
 els.declineFilesBtn.addEventListener('click', async () => {
-  await activeRecv?.link?.sendControl?.({ kind: 'decline' })?.catch(() => {});
+  await activeRecv?.link?.sendControl?.({ kind: 'decline' })?.catch(() => { });
   stopReceiving('Declined');
 });
 
@@ -1695,11 +2037,11 @@ els.recvPauseBtn.addEventListener('click', async () => {
   if (!activeRecv || activeRecv.native) return;
   activeRecv.paused = !activeRecv.paused;
   els.recvPauseBtn.textContent = activeRecv.paused ? 'Resume' : 'Pause';
-  await activeRecv.link?.sendControl?.({ kind: activeRecv.paused ? 'pause' : 'resume' })?.catch(() => {});
+  await activeRecv.link?.sendControl?.({ kind: activeRecv.paused ? 'pause' : 'resume' })?.catch(() => { });
 });
 
 els.recvCancelBtn.addEventListener('click', async () => {
-  await activeRecv?.link?.sendControl?.({ kind: 'cancel' })?.catch(() => {});
+  await activeRecv?.link?.sendControl?.({ kind: 'cancel' })?.catch(() => { });
   stopReceiving('Cancelled');
 });
 
@@ -1709,14 +2051,14 @@ function stopReceiving(reason = 'Idle', { notifyNative = true, keepUi = false } 
   setTransferPulse(false);
   if (activeRecv) {
     if (notifyNative && activeRecv.native && isTauriDesktop) {
-      tauriInvoke('stop_desktop_session').catch(() => {});
+      tauriInvoke('stop_desktop_session').catch(() => { });
     }
     activeRecv.cancelled = true;
     if (activeRecv.writers) {
-      for (const w of activeRecv.writers.values()) w.abort?.().catch(() => {});
+      for (const w of activeRecv.writers.values()) w.abort?.().catch(() => { });
     }
     activeRecv.link?.destroy?.(reason);
-    try { activeRecv.ws?.close(); } catch {}
+    try { activeRecv.ws?.close(); } catch { }
     activeRecv = null;
   }
   if (!keepUi) {
@@ -1769,7 +2111,7 @@ els.scanQrBtn.addEventListener('click', async () => {
           stopCameraScan();
           connectReceiver(codes[0].rawValue);
         }
-      } catch {}
+      } catch { }
     }, 300);
   } catch {
     toast('Camera permission denied or unavailable.');
@@ -1890,6 +2232,16 @@ async function initDesktopBridge() {
         checkServerHealth();
       }
     }
+    if (els.pickBrowseBtn) {
+      els.pickBrowseBtn.classList.remove('hidden');
+      els.pickFilesBtn?.classList.remove('btn-primary');
+      els.pickFilesBtn?.classList.add('btn-secondary');
+      if (els.pickFilesBtn) els.pickFilesBtn.textContent = 'Windows Files';
+      if (els.pickFolderBtn) els.pickFolderBtn.textContent = 'Windows Folders';
+      if (els.dropMicroHint) {
+        els.dropMicroHint.innerHTML = 'Tip: Use <strong>Select Files &amp; Folders</strong> to pick whole folders &amp; files together, or drag &amp; drop them directly from Explorer.';
+      }
+    }
     if (els.pcAppLink) els.pcAppLink.classList.add('hidden');
     if (els.qrCanvas) els.qrCanvas.classList.add('hidden');
     if (els.scanQrBtn) els.scanQrBtn.classList.add('hidden');
@@ -1903,6 +2255,28 @@ async function initDesktopBridge() {
       els.deviceNameInput.value = settings.deviceName;
     }
     if (window.__TAURI__?.event?.listen) {
+      await window.__TAURI__.event.listen('freesend://drag-hover', ({ payload }) => {
+        els.dropZone?.classList.toggle('drag-over', Boolean(payload?.active));
+      });
+
+      await window.__TAURI__.event.listen('freesend://dropped-paths', ({ payload }) => {
+        els.dropZone?.classList.remove('drag-over');
+        if (!payload) return;
+        if (payload.error) {
+          toast(payload.error);
+          return;
+        }
+        const added = addDesktopFileEntries(payload.entries || []);
+        if (added > 0) {
+          const fc = Number(payload.folderCount) || 0;
+          const folderNote = fc > 0 ? ` (from ${fc} folder${fc === 1 ? '' : 's'})` : '';
+          toast(`Added ${added} file${added === 1 ? '' : 's'}${folderNote}`);
+          switchTab('send');
+        } else {
+          toast('Dropped folder(s) contain no files.');
+        }
+      });
+
       await window.__TAURI__.event.listen('freesend://wan-status', ({ payload }) => {
         if (!payload) return;
         desktopInfo.wanInfo = payload;
@@ -2043,7 +2417,7 @@ async function initDesktopBridge() {
         }
       });
     }
-  } catch {}
+  } catch { }
 }
 
 initDesktopBridge().then(() => {
@@ -2053,12 +2427,21 @@ initDesktopBridge().then(() => {
 });
 
 // ---------- Themes & Customization Studio ----------
+const STORAGE_SAVED_THEMES_KEY = 'freesend_saved_themes_v1';
+
 const THEME_PRESETS = Object.freeze({
   paper: {
     label: 'Warm Paper',
     pattern: 'dots',
     font: 'editorial',
+    bodyFont: 'sans',
     relief: 'paper',
+    border: 'medium',
+    width: 'standard',
+    radius: 10,
+    glassOpacity: 92,
+    blur: 4,
+    patternOpacity: 100,
     vars: {
       '--bg': '#f3ede2',
       '--bg-dot': 'rgba(28, 25, 23, 0.085)',
@@ -2093,7 +2476,14 @@ const THEME_PRESETS = Object.freeze({
     label: 'Midnight Obsidian',
     pattern: 'dots',
     font: 'modern',
+    bodyFont: 'sans',
     relief: 'soft',
+    border: 'thin',
+    width: 'standard',
+    radius: 14,
+    glassOpacity: 90,
+    blur: 10,
+    patternOpacity: 100,
     vars: {
       '--bg': '#0b0f17',
       '--bg-dot': 'rgba(148, 163, 184, 0.14)',
@@ -2127,7 +2517,14 @@ const THEME_PRESETS = Object.freeze({
     label: 'Blueprint Studio',
     pattern: 'grid',
     font: 'mono',
+    bodyFont: 'sans',
     relief: 'paper',
+    border: 'medium',
+    width: 'standard',
+    radius: 8,
+    glassOpacity: 90,
+    blur: 6,
+    patternOpacity: 110,
     vars: {
       '--bg': '#0a2540',
       '--bg-dot': 'rgba(56, 189, 248, 0.15)',
@@ -2160,7 +2557,14 @@ const THEME_PRESETS = Object.freeze({
     label: 'Forest Sage',
     pattern: 'dots',
     font: 'editorial',
+    bodyFont: 'sans',
     relief: 'paper',
+    border: 'medium',
+    width: 'standard',
+    radius: 10,
+    glassOpacity: 92,
+    blur: 4,
+    patternOpacity: 100,
     vars: {
       '--bg': '#e9efe9',
       '--bg-dot': 'rgba(19, 42, 30, 0.09)',
@@ -2192,9 +2596,16 @@ const THEME_PRESETS = Object.freeze({
   },
   sunset: {
     label: 'Sunset Ember',
-    pattern: 'clean',
+    pattern: 'aura',
     font: 'modern',
+    bodyFont: 'sans',
     relief: 'soft',
+    border: 'thin',
+    width: 'standard',
+    radius: 14,
+    glassOpacity: 91,
+    blur: 10,
+    patternOpacity: 100,
     vars: {
       '--bg': '#161015',
       '--bg-dot': 'rgba(251, 191, 36, 0.12)',
@@ -2227,7 +2638,14 @@ const THEME_PRESETS = Object.freeze({
     label: 'Monochrome Ink',
     pattern: 'grid',
     font: 'mono',
+    bodyFont: 'sans',
     relief: 'flat',
+    border: 'medium',
+    width: 'standard',
+    radius: 4,
+    glassOpacity: 96,
+    blur: 2,
+    patternOpacity: 100,
     vars: {
       '--bg': '#fafafa',
       '--bg-dot': 'rgba(9, 9, 11, 0.08)',
@@ -2256,16 +2674,193 @@ const THEME_PRESETS = Object.freeze({
       'rgba(161, 161, 170, 0.32)',
     ],
   },
+  cyber: {
+    label: 'Cyber Neon',
+    pattern: 'crosshatch',
+    font: 'mono',
+    bodyFont: 'sans',
+    relief: 'glass',
+    border: 'medium',
+    width: 'wide',
+    radius: 8,
+    glassOpacity: 82,
+    blur: 14,
+    patternOpacity: 120,
+    vars: {
+      '--bg': '#07090f',
+      '--bg-dot': 'rgba(16, 245, 140, 0.12)',
+      '--bg-glow': 'rgba(219, 39, 119, 0.16)',
+      '--surface': '#0e1422',
+      '--card-bg': 'rgba(14, 20, 34, 0.82)',
+      '--surface-2': '#141d31',
+      '--input-bg': '#090e18',
+      '--border': '#25425c',
+      '--ink': '#e2fbe8',
+      '--ink-hover': '#ffffff',
+      '--ink-inverse': '#05080f',
+      '--muted': '#86a89c',
+      '--accent': '#10f58c',
+      '--accent-soft': 'rgba(16, 245, 140, 0.15)',
+      '--success': '#22d3ee',
+      '--success-soft': 'rgba(34, 211, 238, 0.16)',
+      '--warn': '#facc15',
+      '--danger': '#fb7185',
+      '--danger-soft': 'rgba(251, 113, 133, 0.18)',
+      '--danger-hover': 'rgba(251, 113, 133, 0.3)',
+    },
+    particles: [
+      'rgba(16, 245, 140, 0.56)',
+      'rgba(244, 63, 94, 0.44)',
+      'rgba(34, 211, 238, 0.44)',
+    ],
+  },
+  frost: {
+    label: 'Frosted Glass',
+    pattern: 'aura',
+    font: 'rounded',
+    bodyFont: 'sans',
+    relief: 'glass',
+    border: 'thin',
+    width: 'standard',
+    radius: 18,
+    glassOpacity: 74,
+    blur: 16,
+    patternOpacity: 120,
+    vars: {
+      '--bg': '#dbeafe',
+      '--bg-dot': 'rgba(37, 99, 235, 0.1)',
+      '--bg-glow': 'rgba(255, 255, 255, 0.85)',
+      '--surface': '#f8fafc',
+      '--card-bg': 'rgba(248, 250, 252, 0.74)',
+      '--surface-2': 'rgba(241, 245, 249, 0.78)',
+      '--input-bg': '#ffffff',
+      '--border': '#93c5fd',
+      '--ink': '#0f172a',
+      '--ink-hover': '#1e293b',
+      '--ink-inverse': '#f8fafc',
+      '--muted': '#475569',
+      '--accent': '#2563eb',
+      '--accent-soft': 'rgba(37, 99, 235, 0.14)',
+      '--success': '#059669',
+      '--success-soft': '#d1fae5',
+      '--warn': '#d97706',
+      '--danger': '#dc2626',
+      '--danger-soft': '#fee2e2',
+      '--danger-hover': '#fecaca',
+    },
+    particles: [
+      'rgba(37, 99, 235, 0.42)',
+      'rgba(14, 165, 233, 0.4)',
+      'rgba(255, 255, 255, 0.55)',
+    ],
+  },
+  nord: {
+    label: 'Nordic Slate',
+    pattern: 'clean',
+    font: 'modern',
+    bodyFont: 'sans',
+    relief: 'soft',
+    border: 'thin',
+    width: 'standard',
+    radius: 12,
+    glassOpacity: 92,
+    blur: 8,
+    patternOpacity: 100,
+    vars: {
+      '--bg': '#2e3440',
+      '--bg-dot': 'rgba(216, 222, 233, 0.1)',
+      '--bg-glow': 'rgba(136, 192, 208, 0.14)',
+      '--surface': '#3b4252',
+      '--card-bg': 'rgba(59, 66, 82, 0.92)',
+      '--surface-2': '#434c5e',
+      '--input-bg': '#2e3440',
+      '--border': '#4c566a',
+      '--ink': '#eceff4',
+      '--ink-hover': '#ffffff',
+      '--ink-inverse': '#2e3440',
+      '--muted': '#d8dee9',
+      '--accent': '#88c0d0',
+      '--accent-soft': 'rgba(136, 192, 208, 0.18)',
+      '--success': '#a3be8c',
+      '--success-soft': 'rgba(163, 190, 140, 0.18)',
+      '--warn': '#ebcb8b',
+      '--danger': '#bf616a',
+      '--danger-soft': 'rgba(191, 97, 106, 0.2)',
+      '--danger-hover': 'rgba(191, 97, 106, 0.34)',
+    },
+    particles: [
+      'rgba(136, 192, 208, 0.48)',
+      'rgba(163, 190, 140, 0.42)',
+      'rgba(236, 239, 244, 0.28)',
+    ],
+  },
+  retro: {
+    label: 'Amber Terminal',
+    pattern: 'grid',
+    font: 'mono',
+    bodyFont: 'mono',
+    relief: 'paper',
+    border: 'bold',
+    width: 'compact',
+    radius: 2,
+    glassOpacity: 95,
+    blur: 0,
+    patternOpacity: 115,
+    vars: {
+      '--bg': '#17120a',
+      '--bg-dot': 'rgba(245, 158, 11, 0.13)',
+      '--bg-glow': 'rgba(245, 158, 11, 0.12)',
+      '--surface': '#21190d',
+      '--card-bg': 'rgba(33, 25, 13, 0.95)',
+      '--surface-2': '#2b2111',
+      '--input-bg': '#140f08',
+      '--border': '#6e4e1b',
+      '--ink': '#fde68a',
+      '--ink-hover': '#fef3c7',
+      '--ink-inverse': '#17120a',
+      '--muted': '#d9a441',
+      '--accent': '#f59e0b',
+      '--accent-soft': 'rgba(245, 158, 11, 0.18)',
+      '--success': '#84cc16',
+      '--success-soft': 'rgba(132, 204, 22, 0.18)',
+      '--warn': '#fbbf24',
+      '--danger': '#f87171',
+      '--danger-soft': 'rgba(248, 113, 113, 0.18)',
+      '--danger-hover': 'rgba(248, 113, 113, 0.32)',
+    },
+    particles: [
+      'rgba(245, 158, 11, 0.48)',
+      'rgba(253, 230, 138, 0.34)',
+      'rgba(132, 204, 22, 0.32)',
+    ],
+  },
 });
 
 const DEFAULT_THEME_STATE = Object.freeze({
   preset: 'paper',
   customAccent: null,
+  customSuccess: null,
+  customBg: null,
+  customSurface: null,
+  customInk: null,
   pattern: 'dots',
   font: 'editorial',
+  bodyFont: 'sans',
   relief: 'paper',
+  border: 'medium',
+  width: 'standard',
+  radius: 10,
+  glassOpacity: 92,
+  blur: 4,
+  patternOpacity: 100,
+  calmMotion: false,
   particleStyle: 'dashes',
+  particleMode: 'repel',
   particleDensity: 'balanced',
+  particleSpeed: 100,
+  particleScale: 100,
+  particleRadius: 155,
+  customParticleColor: null,
   particlesEnabled: true,
 });
 
@@ -2273,27 +2868,112 @@ function isValidHexColor(val) {
   return typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim());
 }
 
-function hexToRgba(hex, alpha) {
+function parseHexRgb(hex) {
   if (!isValidHexColor(hex)) return null;
   const clean = hex.trim().slice(1);
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function rgbToHex(r, g, b) {
+  const toHex = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function mixHex(hexA, hexB, t) {
+  const a = parseHexRgb(hexA);
+  const b = parseHexRgb(hexB);
+  if (!a || !b) return hexA;
+  const w = Math.max(0, Math.min(1, t));
+  return rgbToHex(
+    a[0] + (b[0] - a[0]) * w,
+    a[1] + (b[1] - a[1]) * w,
+    a[2] + (b[2] - a[2]) * w
+  );
+}
+
+function relativeLuminance(hex) {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return 0.5;
+  const lin = rgb.map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+function contrastRatio(hexA, hexB) {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  const bright = Math.max(l1, l2);
+  const dark = Math.min(l1, l2);
+  return (bright + 0.05) / (dark + 0.05);
+}
+
+function hexToRgba(hex, alpha) {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return null;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+function scaleRgbaAlpha(colorStr, factor) {
+  const match = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(
+    String(colorStr || '')
+  );
+  if (!match) return colorStr;
+  const baseA = match[4] !== undefined ? Number(match[4]) : 1;
+  const nextA = Math.max(0.01, Math.min(0.95, baseA * factor));
+  return `rgba(${match[1]}, ${match[2]}, ${match[3]}, ${nextA.toFixed(3)})`;
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeOptionalHex(val) {
+  return isValidHexColor(val) ? val.trim().toLowerCase() : null;
 }
 
 function sanitizeThemeState(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const preset = Object.prototype.hasOwnProperty.call(THEME_PRESETS, src.preset) ? src.preset : 'paper';
-  const presetDef = THEME_PRESETS[preset];
-  const pattern = ['dots', 'grid', 'clean'].includes(src.pattern) ? src.pattern : presetDef.pattern;
-  const font = ['editorial', 'modern', 'mono'].includes(src.font) ? src.font : presetDef.font;
-  const relief = ['paper', 'soft', 'flat'].includes(src.relief) ? src.relief : presetDef.relief;
-  const particleStyle = ['dashes', 'orbs', 'sparks'].includes(src.particleStyle) ? src.particleStyle : 'dashes';
-  const particleDensity = ['low', 'balanced', 'rich'].includes(src.particleDensity) ? src.particleDensity : 'balanced';
-  const customAccent = isValidHexColor(src.customAccent) ? src.customAccent.trim().toLowerCase() : null;
-  const particlesEnabled = typeof src.particlesEnabled === 'boolean' ? src.particlesEnabled : true;
-  return { preset, customAccent, pattern, font, relief, particleStyle, particleDensity, particlesEnabled };
+  const def = THEME_PRESETS[preset];
+  return {
+    preset,
+    customAccent: sanitizeOptionalHex(src.customAccent),
+    customSuccess: sanitizeOptionalHex(src.customSuccess),
+    customBg: sanitizeOptionalHex(src.customBg),
+    customSurface: sanitizeOptionalHex(src.customSurface),
+    customInk: sanitizeOptionalHex(src.customInk),
+    pattern: ['dots', 'grid', 'crosshatch', 'aura', 'clean'].includes(src.pattern) ? src.pattern : def.pattern,
+    font: ['editorial', 'modern', 'rounded', 'mono'].includes(src.font) ? src.font : def.font,
+    bodyFont: ['sans', 'serif', 'mono'].includes(src.bodyFont) ? src.bodyFont : (def.bodyFont || 'sans'),
+    relief: ['paper', 'soft', 'glass', 'flat'].includes(src.relief) ? src.relief : def.relief,
+    border: ['thin', 'medium', 'bold'].includes(src.border) ? src.border : (def.border || 'medium'),
+    width: ['compact', 'standard', 'wide'].includes(src.width) ? src.width : (def.width || 'standard'),
+    radius: clampInt(src.radius, 0, 22, def.radius ?? 10),
+    glassOpacity: clampInt(src.glassOpacity, 55, 100, def.glassOpacity ?? 92),
+    blur: clampInt(src.blur, 0, 22, def.blur ?? 4),
+    patternOpacity: clampInt(src.patternOpacity, 20, 180, def.patternOpacity ?? 100),
+    calmMotion: typeof src.calmMotion === 'boolean' ? src.calmMotion : false,
+    particleStyle: ['dashes', 'orbs', 'sparks', 'constellation', 'confetti', 'snow'].includes(src.particleStyle)
+      ? src.particleStyle
+      : 'dashes',
+    particleMode: ['repel', 'attract', 'ambient'].includes(src.particleMode) ? src.particleMode : 'repel',
+    particleDensity: ['low', 'balanced', 'rich', 'dense'].includes(src.particleDensity)
+      ? src.particleDensity
+      : 'balanced',
+    particleSpeed: clampInt(src.particleSpeed, 20, 250, 100),
+    particleScale: clampInt(src.particleScale, 60, 200, 100),
+    particleRadius: clampInt(src.particleRadius, 60, 260, 155),
+    customParticleColor: sanitizeOptionalHex(src.customParticleColor),
+    particlesEnabled: typeof src.particlesEnabled === 'boolean' ? src.particlesEnabled : true,
+  };
 }
 
 function loadThemeState() {
@@ -2304,7 +2984,54 @@ function loadThemeState() {
   }
 }
 
+function loadSavedThemes() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_SAVED_THEMES_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((x) => x && typeof x.name === 'string' && x.state && typeof x.state === 'object')
+      .slice(0, 20)
+      .map((x, idx) => ({
+        id: String(x.id || `theme_${idx}`).slice(0, 48),
+        name: x.name.trim().slice(0, 40) || 'Custom Theme',
+        state: sanitizeThemeState(x.state),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+let savedThemes = loadSavedThemes();
 let currentTheme = loadThemeState();
+
+function persistSavedThemes() {
+  localStorage.setItem(STORAGE_SAVED_THEMES_KEY, JSON.stringify(savedThemes.slice(0, 20)));
+}
+
+function renderSavedThemes() {
+  if (!els.savedThemesList) return;
+  if (savedThemes.length === 0) {
+    els.savedThemesList.innerHTML = '<p class="hint">No saved custom themes yet.</p>';
+    return;
+  }
+  els.savedThemesList.innerHTML = savedThemes
+    .map((item) => {
+      const def = THEME_PRESETS[item.state.preset];
+      const dotColor = item.state.customAccent || def?.vars['--accent'] || '#1d4ed8';
+      return `<span class="saved-theme-chip">
+        <button type="button" class="saved-theme-apply" data-load-saved-theme="${escapeHtml(item.id)}">
+          <span class="saved-theme-dot" data-dot-hex="${escapeHtml(dotColor)}"></span>
+          <span>${escapeHtml(item.name)}</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-xs" data-del-saved-theme="${escapeHtml(item.id)}" aria-label="Delete ${escapeHtml(item.name)}">✕</button>
+      </span>`;
+    })
+    .join('');
+
+  els.savedThemesList.querySelectorAll('[data-dot-hex]').forEach((dot) => {
+    if (isValidHexColor(dot.dataset.dotHex)) dot.style.backgroundColor = dot.dataset.dotHex;
+  });
+}
 
 function applyThemeState(nextState, { persist = true } = {}) {
   currentTheme = sanitizeThemeState(nextState);
@@ -2315,20 +3042,90 @@ function applyThemeState(nextState, { persist = true } = {}) {
     root.style.setProperty(k, v);
   }
 
-  let effectiveAccent = presetDef.vars['--accent'];
+  const effectiveBg = currentTheme.customBg || presetDef.vars['--bg'];
+  const effectiveSurface = currentTheme.customSurface || presetDef.vars['--surface'];
+  const effectiveInk = currentTheme.customInk || presetDef.vars['--ink'];
+  const effectiveInkInverse = currentTheme.customInk
+    ? (relativeLuminance(effectiveInk) > 0.48 ? '#09090b' : '#fcfaf5')
+    : presetDef.vars['--ink-inverse'];
+  const effectiveAccent = currentTheme.customAccent || presetDef.vars['--accent'];
+  const effectiveSuccess = currentTheme.customSuccess || presetDef.vars['--success'];
+
+  if (currentTheme.customBg) {
+    root.style.setProperty('--bg', effectiveBg);
+    const darkBg = relativeLuminance(effectiveBg) < 0.35;
+    const baseDot = darkBg ? 'rgba(241, 245, 249, 0.14)' : 'rgba(28, 25, 23, 0.095)';
+    root.style.setProperty('--bg-dot', scaleRgbaAlpha(baseDot, currentTheme.patternOpacity / 100));
+    root.style.setProperty(
+      '--bg-glow',
+      scaleRgbaAlpha(hexToRgba(effectiveAccent, darkBg ? 0.22 : 0.14) || presetDef.vars['--bg-glow'], 1)
+    );
+  } else {
+    root.style.setProperty('--bg-dot', scaleRgbaAlpha(presetDef.vars['--bg-dot'], currentTheme.patternOpacity / 100));
+  }
+
+  root.style.setProperty('--ink', effectiveInk);
+  root.style.setProperty('--ink-inverse', effectiveInkInverse);
+  if (currentTheme.customInk) {
+    root.style.setProperty('--ink-hover', mixHex(effectiveInk, effectiveInkInverse, 0.14));
+  }
+
+  if (currentTheme.customSurface || currentTheme.glassOpacity !== (presetDef.glassOpacity ?? 92)) {
+    root.style.setProperty('--surface', effectiveSurface);
+    const cardBg = hexToRgba(effectiveSurface, currentTheme.glassOpacity / 100);
+    if (cardBg) root.style.setProperty('--card-bg', cardBg);
+  }
+
+  if (currentTheme.customSurface || currentTheme.customInk) {
+    const isDarkSurface = relativeLuminance(effectiveSurface) < 0.35;
+    root.style.setProperty('--surface-2', mixHex(effectiveSurface, effectiveInk, isDarkSurface ? 0.08 : 0.045));
+    root.style.setProperty('--input-bg', mixHex(effectiveSurface, effectiveInkInverse, isDarkSurface ? 0.22 : 0.35));
+    root.style.setProperty('--border', mixHex(effectiveSurface, effectiveInk, 0.22));
+    root.style.setProperty('--muted', mixHex(effectiveInk, effectiveSurface, 0.38));
+  }
+
   let palette = [...presetDef.particles];
   if (currentTheme.customAccent) {
-    effectiveAccent = currentTheme.customAccent;
     root.style.setProperty('--accent', effectiveAccent);
     const soft = hexToRgba(effectiveAccent, 0.16);
     if (soft) root.style.setProperty('--accent-soft', soft);
     const pCol = hexToRgba(effectiveAccent, 0.48);
     if (pCol) palette = [pCol, ...palette.slice(0, 3)];
   }
+  if (currentTheme.customSuccess) {
+    root.style.setProperty('--success', effectiveSuccess);
+    const sSoft = hexToRgba(effectiveSuccess, 0.16);
+    if (sSoft) root.style.setProperty('--success-soft', sSoft);
+  }
+
+  if (currentTheme.customParticleColor) {
+    const c1 = hexToRgba(currentTheme.customParticleColor, 0.56);
+    const c2 = hexToRgba(mixHex(currentTheme.customParticleColor, effectiveInkInverse, 0.35), 0.4);
+    const c3 = hexToRgba(effectiveInk, 0.28);
+    palette = [c1, c2, c3].filter(Boolean);
+  }
+
+  root.style.setProperty('--radius', `${currentTheme.radius}px`);
+  root.style.setProperty('--card-blur', `${currentTheme.blur}px`);
 
   root.dataset.pattern = currentTheme.pattern;
   root.dataset.font = currentTheme.font;
+  root.dataset.bodyFont = currentTheme.bodyFont;
   root.dataset.relief = currentTheme.relief;
+  root.dataset.border = currentTheme.border;
+  root.dataset.width = currentTheme.width;
+  root.dataset.calm = currentTheme.calmMotion ? 'true' : 'false';
+
+  const ratio = contrastRatio(effectiveSurface, effectiveInk);
+  if (els.contrastHealthPill) {
+    if (ratio >= 4.5) {
+      els.contrastHealthPill.textContent = `Contrast ${ratio.toFixed(1)}:1 • ${ratio >= 7 ? 'AAA' : 'AA'}`;
+      els.contrastHealthPill.className = 'pill pill-success';
+    } else {
+      els.contrastHealthPill.textContent = `Low Contrast (${ratio.toFixed(1)}:1)`;
+      els.contrastHealthPill.className = 'pill';
+    }
+  }
 
   if (els.themePresetCards) {
     els.themePresetCards.forEach((card) => {
@@ -2337,15 +3134,54 @@ function applyThemeState(nextState, { persist = true } = {}) {
       card.setAttribute('aria-checked', String(isActive));
     });
   }
+  const hasAnyCustomColor = Boolean(
+    currentTheme.customAccent ||
+    currentTheme.customSuccess ||
+    currentTheme.customBg ||
+    currentTheme.customSurface ||
+    currentTheme.customInk
+  );
   if (els.activeThemePill) {
-    els.activeThemePill.textContent = currentTheme.customAccent ? `${presetDef.label} • Custom` : presetDef.label;
+    els.activeThemePill.textContent = hasAnyCustomColor ? `${presetDef.label} • Custom` : presetDef.label;
   }
+
   if (els.customAccentPicker) els.customAccentPicker.value = effectiveAccent;
+  if (els.customSuccessPicker) els.customSuccessPicker.value = effectiveSuccess;
+  if (els.customBgPicker) els.customBgPicker.value = effectiveBg;
+  if (els.customSurfacePicker) els.customSurfacePicker.value = effectiveSurface;
+  if (els.customInkPicker) els.customInkPicker.value = effectiveInk;
   if (els.themePatternSelect) els.themePatternSelect.value = currentTheme.pattern;
-  if (els.themeFontSelect) els.themeFontSelect.value = currentTheme.font;
   if (els.themeReliefSelect) els.themeReliefSelect.value = currentTheme.relief;
+  if (els.themeFontSelect) els.themeFontSelect.value = currentTheme.font;
+  if (els.themeBodyFontSelect) els.themeBodyFontSelect.value = currentTheme.bodyFont;
+  if (els.themeBorderSelect) els.themeBorderSelect.value = currentTheme.border;
+  if (els.themeWidthSelect) els.themeWidthSelect.value = currentTheme.width;
+
+  if (els.themeRadiusRange) els.themeRadiusRange.value = String(currentTheme.radius);
+  if (els.themeRadiusVal) els.themeRadiusVal.textContent = `${currentTheme.radius}px`;
+  if (els.themeGlassOpacityRange) els.themeGlassOpacityRange.value = String(currentTheme.glassOpacity);
+  if (els.themeGlassOpacityVal) els.themeGlassOpacityVal.textContent = `${currentTheme.glassOpacity}%`;
+  if (els.themeBlurRange) els.themeBlurRange.value = String(currentTheme.blur);
+  if (els.themeBlurVal) els.themeBlurVal.textContent = `${currentTheme.blur}px`;
+  if (els.themePatternOpacityRange) els.themePatternOpacityRange.value = String(currentTheme.patternOpacity);
+  if (els.themePatternOpacityVal) els.themePatternOpacityVal.textContent = `${currentTheme.patternOpacity}%`;
+
   if (els.particleStyleSelect) els.particleStyleSelect.value = currentTheme.particleStyle;
+  if (els.particleModeSelect) els.particleModeSelect.value = currentTheme.particleMode;
   if (els.particleDensitySelect) els.particleDensitySelect.value = currentTheme.particleDensity;
+  if (els.customParticleColorCheckbox) {
+    els.customParticleColorCheckbox.checked = Boolean(currentTheme.customParticleColor);
+  }
+  if (els.customParticleColorPicker) {
+    els.customParticleColorPicker.value = currentTheme.customParticleColor || effectiveAccent;
+  }
+  if (els.particleSpeedRange) els.particleSpeedRange.value = String(currentTheme.particleSpeed);
+  if (els.particleSpeedVal) els.particleSpeedVal.textContent = `${(currentTheme.particleSpeed / 100).toFixed(1)}x`;
+  if (els.particleScaleRange) els.particleScaleRange.value = String(currentTheme.particleScale);
+  if (els.particleScaleVal) els.particleScaleVal.textContent = `${(currentTheme.particleScale / 100).toFixed(1)}x`;
+  if (els.particleRadiusRange) els.particleRadiusRange.value = String(currentTheme.particleRadius);
+  if (els.particleRadiusVal) els.particleRadiusVal.textContent = `${currentTheme.particleRadius}px`;
+  if (els.reducedMotionCheckbox) els.reducedMotionCheckbox.checked = currentTheme.calmMotion;
   if (els.particlesEnabledCheckbox) els.particlesEnabledCheckbox.checked = currentTheme.particlesEnabled;
 
   if (persist) {
@@ -2356,7 +3192,11 @@ function applyThemeState(nextState, { persist = true } = {}) {
     detail: {
       palette,
       style: currentTheme.particleStyle,
+      mode: currentTheme.particleMode,
       density: currentTheme.particleDensity,
+      speed: currentTheme.particleSpeed / 100,
+      scale: currentTheme.particleScale / 100,
+      radius: currentTheme.particleRadius,
       enabled: currentTheme.particlesEnabled,
     },
   }));
@@ -2373,55 +3213,169 @@ els.themePresetCards?.forEach((card) => {
       ...currentTheme,
       preset: id,
       customAccent: null,
+      customSuccess: null,
+      customBg: null,
+      customSurface: null,
+      customInk: null,
       pattern: def.pattern,
       font: def.font,
+      bodyFont: def.bodyFont || 'sans',
       relief: def.relief,
+      border: def.border || 'medium',
+      width: def.width || 'standard',
+      radius: def.radius ?? 10,
+      glassOpacity: def.glassOpacity ?? 92,
+      blur: def.blur ?? 4,
+      patternOpacity: def.patternOpacity ?? 100,
     });
     toast(`Theme switched to ${def.label}`);
   });
 });
 
 els.customAccentPicker?.addEventListener('input', (e) => {
-  if (isValidHexColor(e.target.value)) {
-    applyThemeState({ ...currentTheme, customAccent: e.target.value });
-  }
+  if (isValidHexColor(e.target.value)) applyThemeState({ ...currentTheme, customAccent: e.target.value });
+});
+els.customSuccessPicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) applyThemeState({ ...currentTheme, customSuccess: e.target.value });
+});
+els.customBgPicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) applyThemeState({ ...currentTheme, customBg: e.target.value });
+});
+els.customSurfacePicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) applyThemeState({ ...currentTheme, customSurface: e.target.value });
+});
+els.customInkPicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) applyThemeState({ ...currentTheme, customInk: e.target.value });
 });
 
 els.accentChips?.forEach((chip) => {
   chip.addEventListener('click', () => {
     const hex = chip.dataset.accentColor;
-    if (isValidHexColor(hex)) {
-      applyThemeState({ ...currentTheme, customAccent: hex });
-    }
+    if (isValidHexColor(hex)) applyThemeState({ ...currentTheme, customAccent: hex });
   });
 });
 
 els.clearCustomAccentBtn?.addEventListener('click', () => {
-  applyThemeState({ ...currentTheme, customAccent: null });
+  applyThemeState({
+    ...currentTheme,
+    customAccent: null,
+    customSuccess: null,
+    customBg: null,
+    customSurface: null,
+    customInk: null,
+  });
+  toast('Colors restored to active preset');
 });
 
-els.themePatternSelect?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, pattern: e.target.value });
+els.themePatternSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, pattern: e.target.value }));
+els.themeReliefSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, relief: e.target.value }));
+els.themeFontSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, font: e.target.value }));
+els.themeBodyFontSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, bodyFont: e.target.value }));
+els.themeBorderSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, border: e.target.value }));
+els.themeWidthSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, width: e.target.value }));
+
+els.themeRadiusRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, radius: Number(e.target.value) }));
+els.themeGlassOpacityRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, glassOpacity: Number(e.target.value) }));
+els.themeBlurRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, blur: Number(e.target.value) }));
+els.themePatternOpacityRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, patternOpacity: Number(e.target.value) }));
+
+els.particleStyleSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, particleStyle: e.target.value }));
+els.particleModeSelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, particleMode: e.target.value }));
+els.particleDensitySelect?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, particleDensity: e.target.value }));
+els.customParticleColorCheckbox?.addEventListener('change', (e) => {
+  applyThemeState({
+    ...currentTheme,
+    customParticleColor: e.target.checked ? (els.customParticleColorPicker?.value || '#1d4ed8') : null,
+  });
+});
+els.customParticleColorPicker?.addEventListener('input', (e) => {
+  if (isValidHexColor(e.target.value)) {
+    applyThemeState({ ...currentTheme, customParticleColor: e.target.value });
+  }
+});
+els.particleSpeedRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, particleSpeed: Number(e.target.value) }));
+els.particleScaleRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, particleScale: Number(e.target.value) }));
+els.particleRadiusRange?.addEventListener('input', (e) => applyThemeState({ ...currentTheme, particleRadius: Number(e.target.value) }));
+els.reducedMotionCheckbox?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, calmMotion: e.target.checked }));
+els.particlesEnabledCheckbox?.addEventListener('change', (e) => applyThemeState({ ...currentTheme, particlesEnabled: e.target.checked }));
+
+els.saveThemeBtn?.addEventListener('click', () => {
+  const name = String(els.saveThemeNameInput?.value || '').trim().slice(0, 40);
+  if (!name) {
+    toast('Enter a name for your custom theme.');
+    return;
+  }
+  const existingIdx = savedThemes.findIndex((t) => t.name.toLowerCase() === name.toLowerCase());
+  const entry = {
+    id: existingIdx >= 0 ? savedThemes[existingIdx].id : `t_${Date.now().toString(36)}`,
+    name,
+    state: sanitizeThemeState(currentTheme),
+  };
+  if (existingIdx >= 0) savedThemes[existingIdx] = entry;
+  else savedThemes.unshift(entry);
+  savedThemes = savedThemes.slice(0, 20);
+  persistSavedThemes();
+  renderSavedThemes();
+  if (els.saveThemeNameInput) els.saveThemeNameInput.value = '';
+  toast(`Saved theme "${name}"`);
 });
 
-els.themeFontSelect?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, font: e.target.value });
+els.savedThemesList?.addEventListener('click', (e) => {
+  const loadBtn = e.target.closest('[data-load-saved-theme]');
+  if (loadBtn) {
+    const found = savedThemes.find((t) => t.id === loadBtn.dataset.loadSavedTheme);
+    if (found) {
+      applyThemeState(found.state);
+      toast(`Loaded "${found.name}"`);
+    }
+    return;
+  }
+  const delBtn = e.target.closest('[data-del-saved-theme]');
+  if (delBtn) {
+    savedThemes = savedThemes.filter((t) => t.id !== delBtn.dataset.delSavedTheme);
+    persistSavedThemes();
+    renderSavedThemes();
+  }
 });
 
-els.themeReliefSelect?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, relief: e.target.value });
+els.exportThemeBtn?.addEventListener('click', async () => {
+  const payload = JSON.stringify({ app: 'FreeSend', version: 2, theme: currentTheme }, null, 2);
+  try {
+    await navigator.clipboard.writeText(payload);
+    toast('Theme JSON copied to clipboard');
+  } catch {
+    if (els.themeImportDrawer && els.themeImportInput) {
+      els.themeImportDrawer.classList.remove('hidden');
+      els.themeImportInput.value = payload;
+      els.themeImportInput.select();
+      toast('Theme JSON ready below — copy to share');
+    }
+  }
 });
 
-els.particleStyleSelect?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, particleStyle: e.target.value });
+els.toggleImportThemeBtn?.addEventListener('click', () => {
+  els.themeImportDrawer?.classList.toggle('hidden');
 });
-
-els.particleDensitySelect?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, particleDensity: e.target.value });
+els.cancelImportThemeBtn?.addEventListener('click', () => {
+  els.themeImportDrawer?.classList.add('hidden');
 });
-
-els.particlesEnabledCheckbox?.addEventListener('change', (e) => {
-  applyThemeState({ ...currentTheme, particlesEnabled: e.target.checked });
+els.applyImportThemeBtn?.addEventListener('click', () => {
+  try {
+    const parsed = JSON.parse(els.themeImportInput?.value || '');
+    const candidate = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed.theme && typeof parsed.theme === 'object' ? parsed.theme : parsed)
+      : null;
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      toast('Invalid theme JSON object.');
+      return;
+    }
+    applyThemeState(candidate);
+    els.themeImportDrawer?.classList.add('hidden');
+    if (els.themeImportInput) els.themeImportInput.value = '';
+    toast('Imported & applied custom theme!');
+  } catch {
+    toast('Could not parse theme JSON.');
+  }
 });
 
 els.resetThemeBtn?.addEventListener('click', () => {
@@ -2429,6 +3383,7 @@ els.resetThemeBtn?.addEventListener('click', () => {
   toast('Theme restored to Warm Paper');
 });
 
+renderSavedThemes();
 applyThemeState(currentTheme, { persist: false });
 
 initServiceWorker();

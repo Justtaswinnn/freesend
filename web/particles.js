@@ -19,7 +19,10 @@ if (canvas) {
 
   let particlesEnabled = true;
   let particleStyle = 'dashes';
+  let particleMode = 'repel';
   let densityFactor = 1.0;
+  let speedScale = 1.0;
+  let sizeScale = 1.0;
 
   let width = 0;
   let height = 0;
@@ -58,9 +61,10 @@ if (canvas) {
 
     update(dtScale) {
       // Gentle antigravity buoyancy + organic curl drift
-      const speedMult = transferBoost ? 2.1 : 1.0;
+      const speedMult = (transferBoost ? 2.1 : 1.0) * speedScale;
+      const verticalBase = particleStyle === 'snow' ? 0.24 : -0.18;
       const driftX = Math.sin(time * 0.0008 + this.phase) * 0.16 * speedMult;
-      const driftY = (-0.18 - Math.cos(time * 0.0007 + this.phase) * 0.1) * speedMult;
+      const driftY = (verticalBase - Math.cos(time * 0.0007 + this.phase) * 0.1) * speedMult;
 
       this.vx += driftX * 0.06 * dtScale;
       this.vy += driftY * 0.06 * dtScale;
@@ -68,8 +72,8 @@ if (canvas) {
       // Soft spring pull toward home X so distribution stays balanced across viewport
       this.vx += (this.homeX - this.x) * 0.00065 * dtScale;
 
-      // Pointer repulsion + orbital tangential swirl (signature Antigravity feel)
-      if (pointer.active) {
+      // Pointer repulsion / magnetic attraction (signature Antigravity feel)
+      if (pointer.active && particleMode !== 'ambient') {
         const dx = this.x - pointer.x;
         const dy = this.y - pointer.y;
         const distSq = dx * dx + dy * dy;
@@ -80,11 +84,11 @@ if (canvas) {
           const nx = dx / dist;
           const ny = dy / dist;
 
-          // Radial push outward + gentle tangential swirl around cursor
-          const push = falloff * falloff * 1.45 * dtScale;
+          const dirSign = particleMode === 'attract' ? -0.9 : 1.0;
+          const push = falloff * falloff * 1.45 * dtScale * dirSign;
           const swirl = falloff * 0.55 * dtScale;
-          this.vx += nx * push - ny * swirl + pointer.vx * falloff * 0.03;
-          this.vy += ny * push + nx * swirl + pointer.vy * falloff * 0.03;
+          this.vx += nx * push - ny * swirl + pointer.vx * falloff * 0.03 * dirSign;
+          this.vy += ny * push + nx * swirl + pointer.vy * falloff * 0.03 * dirSign;
 
           // Align dashes tangentially near the cursor halo
           const targetAngle = Math.atan2(ny, nx) + Math.PI / 2;
@@ -114,40 +118,53 @@ if (canvas) {
 
     draw() {
       const color = activePalette[this.colorIndex % activePalette.length] || this.color;
+      const sz = this.size * sizeScale;
+      const dashLen = this.dashLen * sizeScale;
       ctx.fillStyle = color;
       ctx.strokeStyle = color;
-      if (particleStyle === 'orbs') {
+      if (particleStyle === 'orbs' || particleStyle === 'snow') {
         ctx.save();
-        ctx.globalAlpha = 0.72;
+        ctx.globalAlpha = particleStyle === 'snow' ? 0.82 : 0.72;
         ctx.beginPath();
-        ctx.arc(this.x, this.y, this.size * 1.35, 0, Math.PI * 2);
+        ctx.arc(this.x, this.y, sz * (particleStyle === 'snow' ? 1.15 : 1.35), 0, Math.PI * 2);
         ctx.fill();
+        ctx.restore();
+      } else if (particleStyle === 'constellation') {
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, Math.max(1.5, sz * 0.85), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (particleStyle === 'confetti') {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        ctx.rotate(this.angle);
+        ctx.globalAlpha = 0.84;
+        ctx.fillRect(-sz * 1.4, -sz * 0.65, sz * 2.8, sz * 1.3);
         ctx.restore();
       } else if (particleStyle === 'sparks') {
         ctx.save();
         ctx.translate(this.x, this.y);
         ctx.rotate(this.angle);
-        ctx.lineWidth = Math.max(1.1, this.size * 0.45);
+        ctx.lineWidth = Math.max(1.1, sz * 0.45);
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(-this.dashLen * 0.72, 0);
-        ctx.lineTo(this.dashLen * 0.72, 0);
+        ctx.moveTo(-dashLen * 0.72, 0);
+        ctx.lineTo(dashLen * 0.72, 0);
         ctx.stroke();
         ctx.restore();
       } else if (this.isDash) {
         ctx.save();
         ctx.translate(this.x, this.y);
         ctx.rotate(this.angle);
-        ctx.lineWidth = Math.max(1.4, this.size * 0.68);
+        ctx.lineWidth = Math.max(1.4, sz * 0.68);
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(-this.dashLen * 0.5, 0);
-        ctx.lineTo(this.dashLen * 0.5, 0);
+        ctx.moveTo(-dashLen * 0.5, 0);
+        ctx.lineTo(dashLen * 0.5, 0);
         ctx.stroke();
         ctx.restore();
       } else {
         ctx.beginPath();
-        ctx.arc(this.x, this.y, this.size * 0.72, 0, Math.PI * 2);
+        ctx.arc(this.x, this.y, sz * 0.72, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -167,12 +184,39 @@ if (canvas) {
 
   function buildParticles() {
     const area = width * height;
-    const baseCount = Math.max(36, Math.min(135, Math.floor(area / 11500)));
-    const count = Math.max(16, Math.min(220, Math.round(baseCount * densityFactor)));
+    const baseCount = Math.max(36, Math.min(125, Math.floor(area / 11500)));
+    const count = Math.max(16, Math.min(260, Math.round(baseCount * densityFactor)));
     particles = [];
     for (let i = 0; i < count; i++) {
       particles.push(new Particle(Math.random() * width, Math.random() * height));
     }
+  }
+
+  function drawConstellationLinks() {
+    if (particleStyle !== 'constellation' || particles.length < 2) return;
+    const maxDist = 118;
+    const maxDistSq = maxDist * maxDist;
+    const strokeCol = activePalette[0] || 'rgba(29, 78, 216, 0.32)';
+    ctx.save();
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1;
+    for (let i = 0; i < particles.length; i++) {
+      const a = particles[i];
+      for (let j = i + 1; j < particles.length; j++) {
+        const b = particles[j];
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq < maxDistSq) {
+          ctx.globalAlpha = (1 - Math.sqrt(dSq) / maxDist) * 0.35;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
   }
 
   let lastFrame = performance.now();
@@ -185,6 +229,9 @@ if (canvas) {
     ctx.clearRect(0, 0, width, height);
     for (let i = 0; i < particles.length; i++) {
       particles[i].update(dtScale);
+    }
+    drawConstellationLinks();
+    for (let i = 0; i < particles.length; i++) {
       particles[i].draw();
     }
 
@@ -262,10 +309,23 @@ if (canvas) {
         p.color = activePalette[p.colorIndex % activePalette.length];
       }
     }
-    if (d.style && ['dashes', 'orbs', 'sparks'].includes(d.style)) {
+    if (d.style && ['dashes', 'orbs', 'sparks', 'constellation', 'confetti', 'snow'].includes(d.style)) {
       particleStyle = d.style;
     }
-    const nextDensity = d.density === 'low' ? 0.55 : d.density === 'rich' ? 1.6 : 1.0;
+    if (d.mode && ['repel', 'attract', 'ambient'].includes(d.mode)) {
+      particleMode = d.mode;
+    }
+    if (typeof d.speed === 'number' && Number.isFinite(d.speed)) {
+      speedScale = Math.max(0.2, Math.min(2.5, d.speed));
+    }
+    if (typeof d.scale === 'number' && Number.isFinite(d.scale)) {
+      sizeScale = Math.max(0.6, Math.min(2.0, d.scale));
+    }
+    if (typeof d.radius === 'number' && Number.isFinite(d.radius)) {
+      pointer.radius = Math.max(60, Math.min(260, d.radius));
+    }
+    const nextDensity =
+      d.density === 'low' ? 0.55 : d.density === 'rich' ? 1.6 : d.density === 'dense' ? 2.2 : 1.0;
     if (nextDensity !== densityFactor) {
       densityFactor = nextDensity;
       rebuild = true;

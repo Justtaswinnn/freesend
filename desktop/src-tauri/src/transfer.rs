@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,32 @@ pub struct LocalFileEntry {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickPlace {
+    pub label: String,
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryItem {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryListing {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub items: Vec<DirectoryItem>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestFile {
@@ -44,18 +70,193 @@ pub struct ManifestFile {
     pub mime_type: String,
 }
 
+/// Convert an OS path into a readable string without Windows verbatim `\\?\` prefixes.
+pub fn display_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn path_dedup_key(path_str: &str) -> String {
+    #[cfg(windows)]
+    {
+        path_str.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path_str.to_string()
+    }
+}
+
+/// Collect readable OS quick-access folders and local drive roots for the unified picker.
+pub fn list_quick_places() -> Vec<QuickPlace> {
+    let candidates = [
+        ("Desktop", dirs::desktop_dir(), "folder"),
+        ("Downloads", dirs::download_dir(), "folder"),
+        ("Documents", dirs::document_dir(), "folder"),
+        ("Pictures", dirs::picture_dir(), "folder"),
+        ("Videos", dirs::video_dir(), "folder"),
+        ("Home", dirs::home_dir(), "folder"),
+    ];
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (label, opt_path, kind) in candidates {
+        if let Some(path) = opt_path {
+            if path.is_dir() {
+                let path_str = display_path_string(&path);
+                if seen.insert(path_dedup_key(&path_str)) {
+                    out.push(QuickPlace {
+                        label: label.to_string(),
+                        path: path_str,
+                        kind: kind.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for letter in b'C'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            let root_path = Path::new(&root);
+            if std::fs::symlink_metadata(root_path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                if seen.insert(path_dedup_key(&root)) {
+                    out.push(QuickPlace {
+                        label: format!("Drive ({}:)", letter as char),
+                        path: root,
+                        kind: "drive".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if seen.insert("/".to_string()) {
+            out.push(QuickPlace {
+                label: "Computer (/)".to_string(),
+                path: "/".to_string(),
+                kind: "drive".to_string(),
+            });
+        }
+    }
+
+    out
+}
+
+/// List one directory's immediate subfolders and files (directories sorted first).
+pub fn read_directory_listing(dir_path: Option<String>) -> Result<DirectoryListing, String> {
+    const MAX_LISTING_ITEMS: usize = 2500;
+
+    let target = match dir_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => PathBuf::from(raw),
+        None => dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| "Unable to determine a starting directory".to_string())?,
+    };
+
+    if !target.exists() {
+        return Err(format!("Folder does not exist: {}", target.display()));
+    }
+    if !target.is_dir() {
+        return Err(format!("Path is not a folder: {}", target.display()));
+    }
+
+    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+    let current_path = display_path_string(&resolved);
+    let parent_path = resolved.parent().map(display_path_string);
+
+    let read_dir = std::fs::read_dir(&resolved)
+        .map_err(|e| format!("Cannot open {}: {e}", current_path))?;
+
+    let mut items = Vec::new();
+    let mut truncated = false;
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+
+        let (is_dir, size) = if ft.is_dir() {
+            (true, 0)
+        } else if ft.is_file() {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            (false, sz)
+        } else if ft.is_symlink() {
+            match std::fs::metadata(&entry_path) {
+                Ok(m) if m.is_dir() => (true, 0),
+                Ok(m) if m.is_file() => (false, m.len()),
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+
+        items.push(DirectoryItem {
+            name,
+            path: display_path_string(&entry_path),
+            is_dir,
+            size,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    if items.len() > MAX_LISTING_ITEMS {
+        items.truncate(MAX_LISTING_ITEMS);
+        truncated = true;
+    }
+
+    Ok(DirectoryListing {
+        current_path,
+        parent_path,
+        items,
+        truncated,
+    })
+}
+
 pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, String> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for raw in paths {
         let path = Path::new(raw);
         let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read {raw}: {e}"))?;
         if meta.is_file() {
+            let full_path = display_path_string(path);
+            if !seen.insert(path_dedup_key(&full_path)) {
+                continue;
+            }
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file.bin".to_string());
             out.push(LocalFileEntry {
-                full_path: path.to_string_lossy().to_string(),
+                full_path,
                 name: name.clone(),
                 relative_path: name,
                 size: meta.len(),
@@ -64,9 +265,14 @@ pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, Stri
             let root_name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "folder".to_string());
             for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
                 if entry.file_type().is_file() {
+                    let full_path = display_path_string(entry.path());
+                    if !seen.insert(path_dedup_key(&full_path)) {
+                        continue;
+                    }
                     let rel = entry
                         .path()
                         .strip_prefix(path)
@@ -86,7 +292,7 @@ pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, Stri
                     };
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     out.push(LocalFileEntry {
-                        full_path: entry.path().to_string_lossy().to_string(),
+                        full_path,
                         name: entry.file_name().to_string_lossy().to_string(),
                         relative_path,
                         size,
@@ -1306,5 +1512,48 @@ mod tests {
         assert!(mgr.has_active_session().await);
         drop(g2);
         assert!(!mgr.has_active_session().await);
+    }
+
+    #[test]
+    fn directory_listing_and_mixed_collection_handle_folders_and_dedup() {
+        let unique = format!(
+            "freesend_picker_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let sub = root.join("sub_folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_a = root.join("alpha.txt");
+        let file_b = sub.join("nested.bin");
+        std::fs::write(&file_a, b"hello").unwrap();
+        std::fs::write(&file_b, b"world!!").unwrap();
+
+        let listing = read_directory_listing(Some(root.to_string_lossy().to_string())).unwrap();
+        assert_eq!(listing.items.len(), 2);
+        assert!(listing.items[0].is_dir);
+        assert_eq!(listing.items[0].name, "sub_folder");
+        assert!(!listing.items[1].is_dir);
+        assert_eq!(listing.items[1].name, "alpha.txt");
+        assert_eq!(listing.items[1].size, 5);
+
+        let collected = collect_local_files(&[
+            sub.to_string_lossy().to_string(),
+            file_a.to_string_lossy().to_string(),
+            file_b.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+        assert_eq!(collected.len(), 2);
+        let rels: Vec<&str> = collected.iter().map(|f| f.relative_path.as_str()).collect();
+        assert!(rels.contains(&"sub_folder/nested.bin"));
+        assert!(rels.contains(&"alpha.txt"));
+
+        let missing = read_directory_listing(Some(root.join("missing_dir").to_string_lossy().to_string()));
+        assert!(missing.is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

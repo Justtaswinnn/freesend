@@ -13,8 +13,9 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::protocol::generate_join_code;
 use crate::transfer::{
-    collect_local_files, run_desktop_receive, run_desktop_send, DesktopSessionManager,
-    LocalFileEntry,
+    collect_local_files, display_path_string, list_quick_places, read_directory_listing,
+    run_desktop_receive, run_desktop_send, DesktopSessionManager, DirectoryListing, LocalFileEntry,
+    QuickPlace,
 };
 
 #[derive(Default)]
@@ -117,8 +118,22 @@ async fn ensure_wan_port(app: AppHandle) -> Result<upnp::WanPortInfo, String> {
 }
 
 #[tauri::command]
-fn inspect_local_paths(paths: Vec<String>) -> Result<Vec<LocalFileEntry>, String> {
-    collect_local_files(&paths)
+async fn inspect_local_paths(paths: Vec<String>) -> Result<Vec<LocalFileEntry>, String> {
+    tokio::task::spawn_blocking(move || collect_local_files(&paths))
+        .await
+        .map_err(|e| format!("Failed inspecting selected items: {e}"))?
+}
+
+#[tauri::command]
+fn get_quick_places() -> Vec<QuickPlace> {
+    list_quick_places()
+}
+
+#[tauri::command]
+async fn list_directory_entries(dir_path: Option<String>) -> Result<DirectoryListing, String> {
+    tokio::task::spawn_blocking(move || read_directory_listing(dir_path))
+        .await
+        .map_err(|e| format!("Failed listing directory: {e}"))?
 }
 
 #[tauri::command]
@@ -281,10 +296,72 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::DragDrop(drop_event) = event {
+                let app = window.app_handle().clone();
+                match drop_event {
+                    tauri::DragDropEvent::Enter { .. } | tauri::DragDropEvent::Over { .. } => {
+                        let _ = app.emit(
+                            "freesend://drag-hover",
+                            serde_json::json!({ "active": true }),
+                        );
+                    }
+                    tauri::DragDropEvent::Leave => {
+                        let _ = app.emit(
+                            "freesend://drag-hover",
+                            serde_json::json!({ "active": false }),
+                        );
+                    }
+                    tauri::DragDropEvent::Drop { paths, .. } => {
+                        let _ = app.emit(
+                            "freesend://drag-hover",
+                            serde_json::json!({ "active": false }),
+                        );
+                        let str_paths: Vec<String> =
+                            paths.iter().map(|p| display_path_string(p)).collect();
+                        let root_count = str_paths.len();
+                        let folder_count = paths.iter().filter(|p| p.is_dir()).count();
+                        tauri::async_runtime::spawn(async move {
+                            match tokio::task::spawn_blocking(move || {
+                                collect_local_files(&str_paths)
+                            })
+                            .await
+                            {
+                                Ok(Ok(entries)) => {
+                                    let _ = app.emit(
+                                        "freesend://dropped-paths",
+                                        serde_json::json!({
+                                            "entries": entries,
+                                            "rootCount": root_count,
+                                            "folderCount": folder_count,
+                                        }),
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    let _ = app.emit(
+                                        "freesend://dropped-paths",
+                                        serde_json::json!({ "error": err }),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = app.emit(
+                                        "freesend://dropped-paths",
+                                        serde_json::json!({ "error": format!("Drop failed: {err}") }),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             ensure_wan_port,
             inspect_local_paths,
+            get_quick_places,
+            list_directory_entries,
             start_desktop_send,
             start_desktop_receive,
             accept_desktop_receive,
