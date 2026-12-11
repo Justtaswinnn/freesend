@@ -7,6 +7,11 @@ pub const CHUNK_SIZE: usize = 128 * 1024;
 pub const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 pub const ACK_INTERVAL_CHUNKS: usize = 8;
 
+pub const NATIVE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB native chunk size
+pub const NATIVE_WINDOW_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB pipeline window
+pub const NATIVE_ACK_INTERVAL_CHUNKS: usize = 4; // ACK every 4 MiB
+pub const DISK_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential disk buffer
+
 pub const FRAME_CONTROL: u8 = 0x01;
 pub const FRAME_CHUNK: u8 = 0x02;
 pub const FRAME_ACK: u8 = 0x03;

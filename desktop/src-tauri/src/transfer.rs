@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use walkdir::WalkDir;
 
@@ -20,9 +20,9 @@ use crate::crypto::{
     create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame, EphemeralIdentity,
 };
 use crate::protocol::{
-    derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, ACK_INTERVAL_CHUNKS,
-    CHUNK_SIZE, FRAME_ACK, FRAME_CHUNK, FRAME_CONTROL, ROLE_INITIATOR, ROLE_RESPONDER,
-    WINDOW_BYTES,
+    derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, DISK_IO_BUFFER_BYTES,
+    FRAME_ACK, FRAME_CHUNK, FRAME_CONTROL, NATIVE_ACK_INTERVAL_CHUNKS, NATIVE_CHUNK_SIZE,
+    NATIVE_WINDOW_BYTES, ROLE_INITIATOR, ROLE_RESPONDER,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,10 +336,31 @@ pub async fn run_desktop_send(
 
     let mut peers: HashMap<String, SendPeerState> = HashMap::new();
     let files_arc = Arc::new(files);
+    let (stop_tx, stop_rx) = watch::channel(false);
 
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                let _ = stop_tx.send(true);
+                for peer in peers.values() {
+                    if let Some(cipher) = &peer.cipher {
+                        let mut seq_guard = peer.send_seq.lock().await;
+                        let seq = *seq_guard;
+                        *seq_guard += 1;
+                        drop(seq_guard);
+                        if let Ok(enc) = encrypt_frame(
+                            cipher,
+                            FRAME_CONTROL,
+                            ROLE_INITIATOR,
+                            seq,
+                            0,
+                            0,
+                            br#"{"kind":"cancel"}"#,
+                        ) {
+                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc).into()));
+                        }
+                    }
+                }
                 break;
             }
             maybe_msg = ws_read.next() => {
@@ -460,6 +481,7 @@ pub async fn run_desktop_send(
                                 let task_seq = peer.send_seq.clone();
                                 let task_acked = peer.acked_by_file.clone();
                                 let task_notify = peer.ack_notify.clone();
+                                let mut task_stop = stop_rx.clone();
 
                                 tokio::spawn(async move {
                                     let _ = stream_files_rust(
@@ -471,11 +493,18 @@ pub async fn run_desktop_send(
                                         task_seq,
                                         task_acked,
                                         task_notify,
+                                        &mut task_stop,
                                         &task_files,
                                         total_bytes,
                                         offsets,
                                     ).await;
                                 });
+                            } else if kind == "cancel" {
+                                peers.remove(&peer_id);
+                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                                    "kind": "peer-left",
+                                    "peerId": peer_id
+                                }));
                             } else if kind == "transfer-ack" {
                                 let _ = app.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-complete",
@@ -493,8 +522,10 @@ pub async fn run_desktop_send(
         }
     }
 
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     drop(ws_tx);
-    let _ = writer_task.await;
+    writer_task.abort();
     Ok(())
 }
 
@@ -549,16 +580,21 @@ async fn stream_files_rust(
     send_seq: Arc<Mutex<u64>>,
     acked_by_file: Arc<Mutex<HashMap<u32, u64>>>,
     ack_notify: Arc<Notify>,
+    stop_rx: &mut watch::Receiver<bool>,
     files: &[LocalFileEntry],
     total_bytes: u64,
     offsets: HashMap<u32, u64>,
 ) -> Result<(), String> {
     let started = Instant::now();
     let mut total_sent: u64 = 0;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut newly_sent: u64 = 0;
+    let mut buf = vec![0u8; NATIVE_CHUNK_SIZE];
     let mut last_emit = Instant::now();
 
     for (idx, f) in files.iter().enumerate() {
+        if *stop_rx.borrow() {
+            return Ok(());
+        }
         let file_index = idx as u32;
         let resume_off = offsets.get(&file_index).copied().unwrap_or(0).min(f.size);
         let path = Path::new(&f.full_path);
@@ -576,23 +612,26 @@ async fn stream_files_rust(
                 .await
                 .map_err(|e| format!("Seek failed: {e}"))?;
         }
+        let mut reader = BufReader::with_capacity(DISK_IO_BUFFER_BYTES, file);
 
         let mut offset = resume_off;
         while offset < f.size {
+            if *stop_rx.borrow() {
+                return Ok(());
+            }
             loop {
                 let acked = acked_by_file.lock().await.get(&file_index).copied().unwrap_or(0);
-                if offset.saturating_sub(acked) < WINDOW_BYTES {
+                if offset.saturating_sub(acked) < NATIVE_WINDOW_BYTES {
                     break;
                 }
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(50),
-                    ack_notify.notified(),
-                )
-                .await;
+                tokio::select! {
+                    _ = stop_rx.changed() => return Ok(()),
+                    _ = tokio::time::timeout(std::time::Duration::from_millis(50), ack_notify.notified()) => {}
+                }
             }
 
-            let to_read = ((f.size - offset) as usize).min(CHUNK_SIZE);
-            let n = file
+            let to_read = ((f.size - offset) as usize).min(NATIVE_CHUNK_SIZE);
+            let n = reader
                 .read(&mut buf[..to_read])
                 .await
                 .map_err(|e| format!("Read failed: {e}"))?;
@@ -615,6 +654,7 @@ async fn stream_files_rust(
 
             offset += n as u64;
             total_sent += n as u64;
+            newly_sent += n as u64;
 
             if last_emit.elapsed().as_millis() >= 120 || total_sent == total_bytes {
                 last_emit = Instant::now();
@@ -627,7 +667,7 @@ async fn stream_files_rust(
                         "peerName": peer_name,
                         "sentBytes": total_sent,
                         "totalBytes": total_bytes,
-                        "speed": (total_sent as f64) / secs,
+                        "speed": (newly_sent as f64) / secs,
                         "file": f.relative_path,
                     }),
                 );
@@ -694,7 +734,7 @@ pub(crate) async fn prepare_resume_writers(
                 writers.insert(
                     i as u32,
                     OpenReceiveWriter {
-                        writer: BufWriter::with_capacity(256 * 1024, file),
+                        writer: BufWriter::with_capacity(DISK_IO_BUFFER_BYTES, file),
                         part_path,
                         final_path,
                         hasher,
@@ -762,7 +802,7 @@ pub(crate) async fn write_received_chunk(
         writers.insert(
             idx,
             OpenReceiveWriter {
-                writer: BufWriter::with_capacity(256 * 1024, file),
+                writer: BufWriter::with_capacity(DISK_IO_BUFFER_BYTES, file),
                 part_path,
                 final_path,
                 hasher: Sha256::new(),
@@ -779,6 +819,12 @@ pub(crate) async fn write_received_chunk(
     file_received.insert(idx, done);
     *received_total += data.len() as u64;
     Ok(done)
+}
+
+pub(crate) async fn flush_partial_writers(writers: &mut HashMap<u32, OpenReceiveWriter>) {
+    for (_, mut entry) in writers.drain() {
+        let _ = entry.writer.flush().await;
+    }
 }
 
 fn is_loopback_ws_url(url_str: &str) -> bool {
@@ -903,8 +949,10 @@ pub async fn run_desktop_receive(
 
     let mut manifest: Vec<ManifestFile> = Vec::new();
     let mut manifest_accepted = false;
+    let mut completed_ok = false;
     let mut total_bytes: u64 = 0;
     let mut received_total: u64 = 0;
+    let mut newly_received: u64 = 0;
     let mut out_dir = PathBuf::from(default_out_dir);
     let mut writers: HashMap<u32, OpenReceiveWriter> = HashMap::new();
     let mut file_received: HashMap<u32, u64> = HashMap::new();
@@ -915,17 +963,47 @@ pub async fn run_desktop_receive(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                if let Some(ref c) = cipher {
+                    if let Ok(enc) = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, br#"{"kind":"cancel"}"#) {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())),
+                        ).await;
+                    }
+                }
+                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                    "kind": "cancelled",
+                    "message": "Transfer cancelled"
+                }));
                 break;
             }
             maybe_msg = ws_read.next() => {
-                let Some(Ok(msg)) = maybe_msg else { break; };
+                let Some(Ok(msg)) = maybe_msg else {
+                    if !completed_ok {
+                        let _ = app.emit("freesend://recv-event", serde_json::json!({
+                            "kind": "cancelled",
+                            "message": "Sender disconnected"
+                        }));
+                    }
+                    break;
+                };
                 match msg {
                     Message::Text(txt) => {
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
                         let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         if msg_type == "room-full" {
                             let _ = app.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": "Room is full" }));
+                            completed_ok = true;
                             break;
+                        } else if msg_type == "peer-left" {
+                            let left_id = val.get("peerId").and_then(|v| v.as_str()).unwrap_or("");
+                            if sender_peer_id.as_deref() == Some(left_id) && !completed_ok {
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "cancelled",
+                                    "message": "Transfer cancelled by sender"
+                                }));
+                                break;
+                            }
                         } else if msg_type == "joined" {
                             if let Some(arr) = val.get("peers").and_then(|v| v.as_array()) {
                                 for p in arr {
@@ -1022,14 +1100,28 @@ pub async fn run_desktop_receive(
                                 }));
 
                                 if manifest.is_empty() {
+                                    completed_ok = true;
                                     break;
                                 }
 
-                                let Ok(chosen_dir) = acc_rx.await else {
-                                    let dec_msg = serde_json::json!({ "kind": "decline" });
-                                    let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, dec_msg.to_string().as_bytes())?;
-                                    let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
-                                    break;
+                                let chosen_dir = tokio::select! {
+                                    _ = &mut cancel_rx => {
+                                        let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                            "kind": "cancelled",
+                                            "message": "Transfer cancelled"
+                                        }));
+                                        break;
+                                    }
+                                    res = acc_rx => match res {
+                                        Ok(dir) => dir,
+                                        Err(_) => {
+                                            let dec_msg = serde_json::json!({ "kind": "decline" });
+                                            let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, dec_msg.to_string().as_bytes())?;
+                                            let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                                            completed_ok = true;
+                                            break;
+                                        }
+                                    }
                                 };
 
                                 out_dir = PathBuf::from(chosen_dir);
@@ -1073,7 +1165,14 @@ pub async fn run_desktop_receive(
                                 let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, acked, &[])?;
                                 send_seq += 1;
                                 let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                            } else if kind == "cancel" {
+                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "cancelled",
+                                    "message": "Transfer cancelled by sender"
+                                }));
+                                break;
                             } else if kind == "transfer-complete" {
+                                completed_ok = true;
                                 let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
                                 let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
                                 let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
@@ -1110,8 +1209,9 @@ pub async fn run_desktop_receive(
                                 }
                             };
 
+                            newly_received += dec.plaintext.len() as u64;
                             let since_ack = chunks_since_ack.get(&idx).copied().unwrap_or(0) + 1;
-                            if since_ack >= ACK_INTERVAL_CHUNKS {
+                            if since_ack >= NATIVE_ACK_INTERVAL_CHUNKS {
                                 chunks_since_ack.insert(idx, 0);
                                 let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, done, &[])?;
                                 send_seq += 1;
@@ -1127,19 +1227,28 @@ pub async fn run_desktop_receive(
                                     "kind": "progress",
                                     "receivedBytes": received_total,
                                     "totalBytes": total_bytes,
-                                    "speed": (received_total as f64) / secs,
+                                    "speed": (newly_received as f64) / secs,
                                     "file": meta.relative_path,
                                 }));
                             }
                         }
                     }
-                    Message::Close(_) => break,
+                    Message::Close(_) => {
+                        if !completed_ok {
+                            let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                "kind": "cancelled",
+                                "message": "Transfer connection closed by sender"
+                            }));
+                        }
+                        break;
+                    }
                     _ => {}
                 }
             }
         }
     }
 
+    flush_partial_writers(&mut writers).await;
     Ok(())
 }
 
@@ -1178,5 +1287,24 @@ mod tests {
         assert!(validate_ws_url("javascript:alert(1)").is_err());
         assert!(is_loopback_ws_url("ws://127.0.0.1:3000/ws"));
         assert!(!is_loopback_ws_url("ws://192.168.1.42:3000/ws"));
+    }
+
+    #[tokio::test]
+    async fn session_manager_cancels_all_concurrent_tasks_and_tracks_count() {
+        let mgr = Arc::new(DesktopSessionManager::default());
+        assert!(!mgr.has_active_session().await);
+
+        let (rx1, g1) = mgr.register_task().await;
+        let (rx2, g2) = mgr.register_task().await;
+        assert!(mgr.has_active_session().await);
+
+        mgr.cancel_active().await;
+        assert!(rx1.await.is_ok());
+        assert!(rx2.await.is_ok());
+
+        drop(g1);
+        assert!(mgr.has_active_session().await);
+        drop(g2);
+        assert!(!mgr.has_active_session().await);
     }
 }

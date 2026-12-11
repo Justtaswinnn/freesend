@@ -1182,6 +1182,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
 }
 
 function stopSendingRoom(reason = 'Stopped') {
+  setTransferPulse(false);
   if (activeSendRoom) {
     if (activeSendRoom.native && isTauriDesktop) {
       tauriInvoke('stop_desktop_session').catch(() => {});
@@ -1611,7 +1612,14 @@ els.acceptFilesBtn.addEventListener('click', async () => {
     }
     els.recvDecisionBar.classList.add('hidden');
     els.recvProgressBox.classList.remove('hidden');
+    els.recvPauseBtn.classList.add('hidden');
+    els.recvProgressFill.style.width = '0%';
+    els.recvProgressPct.textContent = '0%';
+    els.recvProgressLabel.textContent = 'Connecting stream...';
+    els.recvProgressBytes.textContent = `0 B / ${formatBytes(activeRecv.totalBytes || 0)}`;
+    els.recvProgressSpeed.textContent = 'Starting transfer...';
     els.recvStatusPill.textContent = 'Streaming to SSD via Rust...';
+    setTransferPulse(true);
     await tauriInvoke('accept_desktop_receive', { outDir });
     return;
   }
@@ -1634,6 +1642,7 @@ els.acceptFilesBtn.addEventListener('click', async () => {
   setTransferPulse(true);
   els.recvDecisionBar.classList.add('hidden');
   els.recvProgressBox.classList.remove('hidden');
+  els.recvPauseBtn.classList.remove('hidden');
   els.recvStatusPill.textContent = 'Streaming to disk...';
   await activeRecv.link.sendControl({ kind: 'accept', offsets: {} });
 });
@@ -1669,6 +1678,7 @@ els.resumeFileBtn.addEventListener('click', async () => {
     activeRecv.accepted = true;
     els.recvDecisionBar.classList.add('hidden');
     els.recvProgressBox.classList.remove('hidden');
+    els.recvPauseBtn.classList.remove('hidden');
     els.recvStatusPill.textContent = `Resuming from ${formatBytes(existing.size)}...`;
     await activeRecv.link.sendControl({ kind: 'accept', offsets: { 0: existing.size } });
   } catch (err) {
@@ -1677,30 +1687,28 @@ els.resumeFileBtn.addEventListener('click', async () => {
 });
 
 els.declineFilesBtn.addEventListener('click', async () => {
-  if (!activeRecv) return;
-  await activeRecv.link?.sendControl({ kind: 'decline' }).catch(() => {});
+  await activeRecv?.link?.sendControl?.({ kind: 'decline' })?.catch(() => {});
   stopReceiving('Declined');
 });
 
 els.recvPauseBtn.addEventListener('click', async () => {
-  if (!activeRecv) return;
+  if (!activeRecv || activeRecv.native) return;
   activeRecv.paused = !activeRecv.paused;
   els.recvPauseBtn.textContent = activeRecv.paused ? 'Resume' : 'Pause';
-  await activeRecv.link?.sendControl({ kind: activeRecv.paused ? 'pause' : 'resume' });
+  await activeRecv.link?.sendControl?.({ kind: activeRecv.paused ? 'pause' : 'resume' })?.catch(() => {});
 });
 
 els.recvCancelBtn.addEventListener('click', async () => {
-  if (!activeRecv) return;
-  await activeRecv.link?.sendControl({ kind: 'cancel' }).catch(() => {});
+  await activeRecv?.link?.sendControl?.({ kind: 'cancel' })?.catch(() => {});
   stopReceiving('Cancelled');
 });
 
 els.disconnectRecvBtn.addEventListener('click', () => stopReceiving('Disconnected'));
 
-function stopReceiving(reason = 'Idle') {
+function stopReceiving(reason = 'Idle', { notifyNative = true, keepUi = false } = {}) {
   setTransferPulse(false);
   if (activeRecv) {
-    if (activeRecv.native && isTauriDesktop) {
+    if (notifyNative && activeRecv.native && isTauriDesktop) {
       tauriInvoke('stop_desktop_session').catch(() => {});
     }
     activeRecv.cancelled = true;
@@ -1710,6 +1718,14 @@ function stopReceiving(reason = 'Idle') {
     activeRecv.link?.destroy?.(reason);
     try { activeRecv.ws?.close(); } catch {}
     activeRecv = null;
+  }
+  if (!keepUi) {
+    els.recvProgressBox.classList.add('hidden');
+    els.recvDecisionBar.classList.add('hidden');
+    els.recvManifestBox.classList.add('hidden');
+    els.recvSecurityBox.classList.add('hidden');
+    els.recvEmptyState.classList.remove('hidden');
+    els.recvProgressFill.style.width = '0%';
   }
   els.joinBtn.disabled = false;
   els.disconnectRecvBtn.classList.add('hidden');
@@ -1915,6 +1931,12 @@ async function initDesktopBridge() {
           els.sendPeerStatus.textContent = 'Direct P2P NAT Hole-Punching Ready (Wi-Fi + Internet) — share link above';
         } else if (payload.kind === 'p2p-status' && payload.message) {
           els.sendPeerStatus.textContent = `LAN Ready (P2P notice: ${payload.message})`;
+        } else if (payload.kind === 'transport-update') {
+          const p = activeSendRoom.peers.get(payload.peerId);
+          if (p && payload.transport) {
+            p.link.transportMode = payload.transport;
+            renderSendPeers(activeSendRoom);
+          }
         } else if (payload.kind === 'peer-ready') {
           activeSendRoom.peers.set(payload.peerId, {
             id: payload.peerId,
@@ -1960,6 +1982,9 @@ async function initDesktopBridge() {
           els.recvTransportBadge.textContent = payload.transport || 'Rust E2EE Engine';
           els.recvTransportBadge.className = 'pill pill-success';
           els.recvStatusPill.textContent = 'Waiting for manifest...';
+        } else if (payload.kind === 'transport-update' && payload.transport) {
+          els.recvTransportBadge.textContent = payload.transport;
+          els.recvTransportBadge.className = 'pill pill-success';
         } else if (payload.kind === 'manifest') {
           activeRecv.manifest = payload.files || [];
           activeRecv.totalBytes = payload.totalBytes || 0;
@@ -1993,6 +2018,7 @@ async function initDesktopBridge() {
           els.recvProgressBytes.textContent = `${formatBytes(payload.receivedBytes)} / ${formatBytes(payload.totalBytes)}`;
           els.recvProgressSpeed.textContent = `${formatBytes(payload.speed)}/s • ETA ${formatDuration(rem / Math.max(payload.speed, 1))}`;
         } else if (payload.kind === 'complete') {
+          setTransferPulse(false);
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
           els.recvProgressLabel.textContent = `Saved to ${payload.outDir}!`;
           els.recvProgressPct.textContent = '100%';
@@ -2005,12 +2031,15 @@ async function initDesktopBridge() {
             bytes: payload.totalBytes ?? activeRecv.totalBytes ?? 0,
             transport: els.recvTransportBadge.textContent || 'P2P QUIC',
           });
+          activeRecv = null;
           toast('Transfer complete & SHA-256 verified!');
+        } else if (payload.kind === 'cancelled') {
+          const msg = payload.message || 'Transfer cancelled';
+          stopReceiving(msg, { notifyNative: false });
+          toast(msg);
         } else if (payload.kind === 'error') {
           toast(payload.message);
-          els.recvStatusPill.textContent = 'Error';
-          els.joinBtn.disabled = false;
-          els.disconnectRecvBtn.classList.add('hidden');
+          stopReceiving('Error', { notifyNative: false });
         }
       });
     }
