@@ -17,16 +17,12 @@ import readline from 'node:readline/promises';
 import { once } from 'node:events';
 
 import {
-  CHUNK_SIZE,
-  WINDOW_BYTES,
-  ACK_INTERVAL_CHUNKS,
   FRAME_TYPE,
   SENDER_ROLE,
   generateJoinCode,
   formatJoinCode,
   normalizeJoinCode,
   deriveRoomId,
-  wrapRelayFrame,
   unwrapRelayFrame,
   encodeJson,
   decodeJson,
@@ -35,10 +31,88 @@ import {
 import {
   createEphemeralKeyPair,
   deriveSessionKey,
-  encryptFrame,
-  decryptFrame,
 } from '../shared/crypto.js';
 import { renderQrToAscii } from '../shared/qr.js';
+
+const CLI_CHUNK_SIZE = 1024 * 1024; // 1 MiB chunks for Node TCP & WS streams
+const CLI_WINDOW_BYTES = 32 * 1024 * 1024;
+const CLI_ACK_INTERVAL_CHUNKS = 8;
+const FRAME_HEADER_BYTES = 26;
+const TAG_BYTES = 16;
+
+function encryptFrameSync(rawKey, frameType, senderRole, seq, metaA, metaB, plaintext, prefixBytes = 0) {
+  const plainBuf = Buffer.isBuffer(plaintext)
+    ? plaintext
+    : Buffer.from(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
+  const frameLen = FRAME_HEADER_BYTES + plainBuf.length + TAG_BYTES;
+  const out = Buffer.allocUnsafe(prefixBytes + frameLen);
+
+  out[prefixBytes] = 1;
+  out[prefixBytes + 1] = frameType;
+  out.writeUInt32BE(senderRole >>> 0, prefixBytes + 2);
+  out.writeBigUInt64BE(BigInt(seq), prefixBytes + 6);
+  out.writeUInt32BE(metaA >>> 0, prefixBytes + 14);
+  out.writeBigUInt64BE(BigInt(metaB), prefixBytes + 18);
+
+  const iv = out.subarray(prefixBytes + 2, prefixBytes + 14);
+  const aad = out.subarray(prefixBytes, prefixBytes + FRAME_HEADER_BYTES);
+  const cipher = crypto.createCipheriv('aes-256-gcm', rawKey, iv);
+  cipher.setAAD(aad);
+  const encPart = cipher.update(plainBuf);
+  let written = 0;
+  if (encPart.length > 0) {
+    encPart.copy(out, prefixBytes + FRAME_HEADER_BYTES);
+    written = encPart.length;
+  }
+  const finPart = cipher.final();
+  if (finPart.length > 0) {
+    finPart.copy(out, prefixBytes + FRAME_HEADER_BYTES + written);
+    written += finPart.length;
+  }
+  cipher.getAuthTag().copy(out, prefixBytes + FRAME_HEADER_BYTES + written);
+  return out;
+}
+
+function decryptFrameSync(rawKey, frameBuf, lastSeqByRole) {
+  const buf = Buffer.isBuffer(frameBuf)
+    ? frameBuf
+    : Buffer.from(frameBuf.buffer, frameBuf.byteOffset, frameBuf.byteLength);
+  if (buf.length < FRAME_HEADER_BYTES + TAG_BYTES) {
+    throw new Error('Encrypted frame too short');
+  }
+  if (buf[0] !== 1) {
+    throw new Error(`Unsupported frame version: ${buf[0]}`);
+  }
+  const frameType = buf[1];
+  const senderRole = buf.readUInt32BE(2);
+  const seq = buf.readBigUInt64BE(6);
+  const metaA = buf.readUInt32BE(14);
+  const metaB = Number(buf.readBigUInt64BE(18));
+
+  if (lastSeqByRole) {
+    const prev = lastSeqByRole.get(senderRole) ?? 0n;
+    if (seq <= prev) {
+      throw new Error(`Replay or out-of-order frame detected (${seq} <= ${prev})`);
+    }
+  }
+
+  const header = buf.subarray(0, FRAME_HEADER_BYTES);
+  const iv = buf.subarray(2, 14);
+  const ciphertext = buf.subarray(FRAME_HEADER_BYTES, buf.length - TAG_BYTES);
+  const tag = buf.subarray(buf.length - TAG_BYTES);
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', rawKey, iv);
+  decipher.setAAD(header);
+  decipher.setAuthTag(tag);
+  const p1 = decipher.update(ciphertext);
+  const p2 = decipher.final();
+  const plaintext = p2.length === 0 ? p1 : Buffer.concat([p1, p2]);
+
+  if (lastSeqByRole) {
+    lastSeqByRole.set(senderRole, seq);
+  }
+  return { frameType, senderRole, seq, metaA, metaB, plaintext };
+}
 
 function getLocalIpv4Addresses() {
   const result = [];
@@ -120,16 +194,28 @@ async function toUint8Array(data) {
   return new Uint8Array(Buffer.from(data));
 }
 
-function encodeTcpPacket(frame) {
-  const header = Buffer.allocUnsafe(4);
-  header.writeUInt32BE(frame.byteLength, 0);
-  return Buffer.concat([header, Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)]);
-}
-
 function attachTcpFrameReader(socket, onFrame, onError = () => {}) {
-  let buf = Buffer.alloc(0);
+  const rxChunks = [];
+  let rxOffset = 0;
+  let rxBytes = 0;
+  const lenScratch = Buffer.allocUnsafe(4);
   let draining = false;
   let pendingData = false;
+
+  function peek4Bytes() {
+    let copied = 0;
+    let idx = 0;
+    let off = rxOffset;
+    while (copied < 4 && idx < rxChunks.length) {
+      const c = rxChunks[idx];
+      const take = Math.min(4 - copied, c.length - off);
+      c.copy(lenScratch, copied, off, off + take);
+      copied += take;
+      idx++;
+      off = 0;
+    }
+    return lenScratch.readUInt32BE(0);
+  }
 
   async function drainFrames() {
     if (draining) {
@@ -140,16 +226,41 @@ function attachTcpFrameReader(socket, onFrame, onError = () => {}) {
     try {
       do {
         pendingData = false;
-        while (buf.length >= 4) {
-          const len = buf.readUInt32BE(0);
+        while (rxBytes >= 4) {
+          const first = rxChunks[0];
+          const len = first.length - rxOffset >= 4 ? first.readUInt32BE(rxOffset) : peek4Bytes();
           if (len > 8 * 1024 * 1024) {
             socket.destroy(new Error('TCP frame too large'));
             return;
           }
-          if (buf.length < 4 + len) break;
-          const frame = new Uint8Array(buf.subarray(4, 4 + len));
-          buf = buf.subarray(4 + len);
-          await onFrame(frame);
+          const frameTotal = 4 + len;
+          if (rxBytes < frameTotal) break;
+
+          let frame;
+          if (first.length - rxOffset >= frameTotal) {
+            frame = first.subarray(rxOffset + 4, rxOffset + frameTotal);
+            rxOffset += frameTotal;
+            rxBytes -= frameTotal;
+            if (rxOffset === first.length) {
+              rxChunks.shift();
+              rxOffset = 0;
+            }
+          } else {
+            if (rxOffset > 0) {
+              rxChunks[0] = rxChunks[0].subarray(rxOffset);
+              rxOffset = 0;
+            }
+            const flat = Buffer.concat(rxChunks, rxBytes);
+            frame = flat.subarray(4, frameTotal);
+            const rem = flat.subarray(frameTotal);
+            rxChunks.length = 0;
+            if (rem.length > 0) rxChunks.push(rem);
+            rxBytes = rem.length;
+          }
+          const maybePromise = onFrame(frame);
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            await maybePromise;
+          }
         }
       } while (pendingData);
     } catch (err) {
@@ -160,7 +271,10 @@ function attachTcpFrameReader(socket, onFrame, onError = () => {}) {
   }
 
   socket.on('data', (chunk) => {
-    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+    if (chunk.length > 0) {
+      rxChunks.push(chunk);
+      rxBytes += chunk.length;
+    }
     void drainFrames();
   });
 }
@@ -311,9 +425,12 @@ export async function sendCommand({
 
   function getOrCreatePeer(remotePeerId) {
     if (peers.has(remotePeerId)) return peers.get(remotePeerId);
+    const peerBytes = Buffer.from(remotePeerId.padEnd(16, '0').slice(0, 16), 'hex');
     const state = {
       id: remotePeerId,
+      peerBytes: peerBytes.length === 8 ? peerBytes : Buffer.alloc(8),
       aesKey: null,
+      rawKey: null,
       safetyCode: null,
       transportMode: null,
       tcpSocket: null,
@@ -331,27 +448,23 @@ export async function sendCommand({
   }
 
   async function sendEncryptedTo(peerState, frameType, plaintext, metaA = 0, metaB = 0) {
-    if (closed || !peerState.aesKey) throw new Error('Session closed');
+    if (closed || !peerState.rawKey) throw new Error('Session closed');
     const seq = peerState.sendSeq++;
-    const frame = await encryptFrame({
-      aesKey: peerState.aesKey,
-      frameType,
-      senderRole: SENDER_ROLE.INITIATOR,
-      seq,
-      metaA,
-      metaB,
-      plaintext,
-    });
     if (peerState.transportMode === 'tcp-direct' && peerState.tcpSocket && !peerState.tcpSocket.destroyed) {
-      const ok = peerState.tcpSocket.write(encodeTcpPacket(frame));
+      const pkt = encryptFrameSync(peerState.rawKey, frameType, SENDER_ROLE.INITIATOR, seq, metaA, metaB, plaintext, 4);
+      pkt.writeUInt32BE(pkt.length - 4, 0);
+      const ok = peerState.tcpSocket.write(pkt);
       if (!ok) await once(peerState.tcpSocket, 'drain');
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
-      while (!closed && ws.bufferedAmount > 4 * 1024 * 1024) {
-        await new Promise((r) => setTimeout(r, 10));
+      while (!closed && ws.bufferedAmount > 16 * 1024 * 1024) {
+        await new Promise((r) => setTimeout(r, 5));
       }
-      ws.send(wrapRelayFrame(peerState.id, frame));
+      const pkt = encryptFrameSync(peerState.rawKey, frameType, SENDER_ROLE.INITIATOR, seq, metaA, metaB, plaintext, 9);
+      pkt[0] = 0x01;
+      peerState.peerBytes.copy(pkt, 1);
+      ws.send(pkt);
       return;
     }
     throw new Error('Transport disconnected');
@@ -401,14 +514,15 @@ export async function sendCommand({
       }
 
       const handle = await fsp.open(f.fullPath, 'r');
-      const chunkBuf = Buffer.allocUnsafe(CHUNK_SIZE);
+      const chunkBuf = Buffer.allocUnsafe(CLI_CHUNK_SIZE);
       let offset = resumeOffset;
+      let lastProg = 0;
       try {
         while (offset < f.size) {
           if (closed) return;
           while (!closed) {
             const acked = peerState.ackedByFile.get(fileIndex) ?? 0;
-            if (offset - acked < WINDOW_BYTES) break;
+            if (offset - acked < CLI_WINDOW_BYTES) break;
             await new Promise((resolve) => {
               const t = setTimeout(resolve, 40);
               peerState.ackWaiters.push(() => {
@@ -417,17 +531,21 @@ export async function sendCommand({
               });
             });
           }
-          const toRead = Math.min(CHUNK_SIZE, f.size - offset);
+          const toRead = Math.min(CLI_CHUNK_SIZE, f.size - offset);
           const { bytesRead } = await handle.read(chunkBuf, 0, toRead, offset);
           if (bytesRead <= 0) break;
           const slice = chunkBuf.subarray(0, bytesRead);
           hasher.update(slice);
-          await sendEncryptedTo(peerState, FRAME_TYPE.CHUNK, new Uint8Array(slice), fileIndex, offset);
+          await sendEncryptedTo(peerState, FRAME_TYPE.CHUNK, slice, fileIndex, offset);
           offset += bytesRead;
           totalSent += bytesRead;
           if (onProgress) {
-            const elapsed = Math.max((Date.now() - startMs) / 1000, 0.05);
-            onProgress({ totalSent, totalBytes, file: f.relativePath, speed: totalSent / elapsed });
+            const now = Date.now();
+            if (now - lastProg >= 100 || totalSent === totalBytes) {
+              lastProg = now;
+              const elapsed = Math.max((now - startMs) / 1000, 0.05);
+              onProgress({ totalSent, totalBytes, file: f.relativePath, speed: totalSent / elapsed });
+            }
           }
         }
       } finally {
@@ -445,12 +563,8 @@ export async function sendCommand({
   }
 
   async function handleIncomingFrame(peerState, rawBytes) {
-    if (!peerState.aesKey || closed) return;
-    const decoded = await decryptFrame({
-      aesKey: peerState.aesKey,
-      frame: rawBytes,
-      lastSeqByRole: peerState.lastSeqByRole,
-    });
+    if (!peerState.rawKey || closed) return;
+    const decoded = decryptFrameSync(peerState.rawKey, rawBytes, peerState.lastSeqByRole);
     if (decoded.frameType === FRAME_TYPE.ACK) {
       peerState.ackedByFile.set(decoded.metaA, decoded.metaB);
       peerState.ackWaiters.splice(0).forEach((fn) => fn());
@@ -602,8 +716,10 @@ export async function sendCommand({
               localPublicKeyBase64: localKeys.publicKeyBase64,
               remotePublicKeyBase64: msg.publicKeyBase64,
               joinCode,
+              extractable: true,
             });
             peerState.aesKey = derived.aesKey;
+            peerState.rawKey = derived.rawKey;
             peerState.safetyCode = derived.safetyCode;
             if (!peerState.remoteCapabilities.isCli || forceRelay || peerState.remoteCapabilities.forceRelay) {
               await activateAndSendManifest(peerState, 'relay');
@@ -672,7 +788,9 @@ export async function receiveCommand({
   let sendSeq = 1n;
   let localPeerId = null;
   let senderPeerId = null;
+  let senderPeerBytes = Buffer.alloc(8);
   let aesKey = null;
+  let rawKey = null;
   let safetyCode = null;
   let transportMode = 'relay';
   let tcpSocket = null;
@@ -698,24 +816,24 @@ export async function receiveCommand({
   });
 
   async function sendEncrypted(frameType, plaintext, metaA = 0, metaB = 0) {
-    if (closed || !aesKey) throw new Error('Session closed');
+    if (closed || !rawKey) throw new Error('Session closed');
     const seq = sendSeq++;
-    const frame = await encryptFrame({
-      aesKey,
-      frameType,
-      senderRole: SENDER_ROLE.RESPONDER,
-      seq,
-      metaA,
-      metaB,
-      plaintext,
-    });
     if (transportMode === 'tcp-direct' && tcpSocket && !tcpSocket.destroyed) {
-      const ok = tcpSocket.write(encodeTcpPacket(frame));
+      const pkt = encryptFrameSync(rawKey, frameType, SENDER_ROLE.RESPONDER, seq, metaA, metaB, plaintext, 4);
+      pkt.writeUInt32BE(pkt.length - 4, 0);
+      const ok = tcpSocket.write(pkt);
       if (!ok) await once(tcpSocket, 'drain');
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(wrapRelayFrame(senderPeerId, frame));
+      const pkt = encryptFrameSync(rawKey, frameType, SENDER_ROLE.RESPONDER, seq, metaA, metaB, plaintext, 9);
+      if (senderPeerId) {
+        pkt[0] = 0x01;
+        senderPeerBytes.copy(pkt, 1);
+      } else {
+        pkt.fill(0, 0, 9);
+      }
+      ws.send(pkt);
       return;
     }
     throw new Error('Transport disconnected');
@@ -741,8 +859,8 @@ export async function receiveCommand({
   }
 
   async function handleIncomingFrame(rawBytes) {
-    if (!aesKey || closed) return;
-    const decoded = await decryptFrame({ aesKey, frame: rawBytes, lastSeqByRole });
+    if (!rawKey || closed) return;
+    const decoded = decryptFrameSync(rawKey, rawBytes, lastSeqByRole);
 
     if (decoded.frameType === FRAME_TYPE.CONTROL) {
       const msg = decodeJson(decoded.plaintext);
@@ -802,7 +920,7 @@ export async function receiveCommand({
           const finalPath = sanitizeOutputPath(outDir, meta.relativePath || meta.name);
           const partPath = `${finalPath}.freesend-part`;
           const hasher = await hashFilePrefix(partPath, off);
-          const stream = fs.createWriteStream(partPath, { flags: 'a' });
+          const stream = fs.createWriteStream(partPath, { flags: 'a', highWaterMark: 4 * 1024 * 1024 });
           writers.set(idx, { stream, partPath, finalPath, hasher });
           fileReceived.set(idx, off);
           receivedTotal += off;
@@ -875,7 +993,7 @@ export async function receiveCommand({
         const finalPath = sanitizeOutputPath(outDir, meta.relativePath || meta.name);
         const partPath = `${finalPath}.freesend-part`;
         await fsp.mkdir(path.dirname(finalPath), { recursive: true });
-        const stream = fs.createWriteStream(partPath);
+        const stream = fs.createWriteStream(partPath, { highWaterMark: 4 * 1024 * 1024 });
         const hasher = crypto.createHash('sha256');
         entry = { stream, partPath, finalPath, hasher };
         writers.set(fileIndex, entry);
@@ -891,7 +1009,7 @@ export async function receiveCommand({
       receivedTotal += decoded.plaintext.byteLength;
 
       const countSinceAck = (chunksSinceAck.get(fileIndex) || 0) + 1;
-      if (countSinceAck >= ACK_INTERVAL_CHUNKS) {
+      if (countSinceAck >= CLI_ACK_INTERVAL_CHUNKS) {
         chunksSinceAck.set(fileIndex, 0);
         await sendAck(fileIndex, fileDone);
       } else {
@@ -966,6 +1084,8 @@ export async function receiveCommand({
           sendKeyExchange(senderPeerId);
         } else if (msg.type === 'key-exchange' && msg.from && msg.capabilities?.role !== 'receiver') {
           senderPeerId = msg.from;
+          const b = Buffer.from(senderPeerId.padEnd(16, '0').slice(0, 16), 'hex');
+          if (b.length === 8) b.copy(senderPeerBytes, 0);
           sendKeyExchange(senderPeerId);
           if (!aesKey) {
             const derived = await deriveSessionKey({
@@ -973,8 +1093,10 @@ export async function receiveCommand({
               localPublicKeyBase64: localKeys.publicKeyBase64,
               remotePublicKeyBase64: msg.publicKeyBase64,
               joinCode,
+              extractable: true,
             });
             aesKey = derived.aesKey;
+            rawKey = derived.rawKey;
             safetyCode = derived.safetyCode;
             logger.log(`E2EE established! Safety Code: ${safetyCode}`);
 

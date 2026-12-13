@@ -1,29 +1,33 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use aes_gcm::Aes256Gcm;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
-use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tauri::AppHandle;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use walkdir::WalkDir;
 
 use crate::crypto::{
-    create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame, EphemeralIdentity,
+    create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame,
+    seal_frame_in_place, EphemeralIdentity, SessionCipher,
+};
+use crate::fast_pipeline::{
+    accept_authenticated_tcp_v2_streams, build_tcp_candidates, connect_tcp_v2_streams,
+    handle_embedded_fsend2_stream, run_pipelined_send, scan_resume_offsets,
+    send_over_framed_streams, spawn_framed_receivers, EventSink, FileDoneDigest,
+    ReceivePipelineHandle, RecvChunkWork, TcpV2RouteGuard, TcpV2Router, TCP_V2_STREAMS,
 };
 use crate::protocol::{
-    derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, DISK_IO_BUFFER_BYTES,
-    FRAME_ACK, FRAME_CHUNK, FRAME_CONTROL, NATIVE_ACK_INTERVAL_CHUNKS, NATIVE_CHUNK_SIZE,
-    NATIVE_WINDOW_BYTES, ROLE_INITIATOR, ROLE_RESPONDER,
+    derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, AEAD_TAG_SIZE,
+    FRAME_ACK, FRAME_CHUNK, FRAME_CONTROL, HEADER_SIZE, NATIVE_ACK_INTERVAL_CHUNKS,
+    NATIVE_CHUNK_SIZE, ROLE_DATA_STREAM_BASE, ROLE_INITIATOR, ROLE_RESPONDER, WS_CHUNK_SIZE,
 };
+use crate::upnp::WanPortInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -362,63 +366,6 @@ fn validate_ws_url(url_str: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) async fn hash_file_prefix(path: &Path, byte_count: u64) -> Result<Sha256, String> {
-    let mut hasher = Sha256::new();
-    if byte_count == 0 {
-        return Ok(hasher);
-    }
-    let mut file = File::open(path)
-        .await
-        .map_err(|e| format!("Failed opening partial file: {e}"))?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut remaining = byte_count;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        let n = file
-            .read(&mut buf[..to_read])
-            .await
-            .map_err(|e| format!("Failed hashing prefix: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hasher)
-}
-
-fn encode_tcp_packet(frame: &[u8]) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(4 + frame.len());
-    pkt.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-    pkt.extend_from_slice(frame);
-    pkt
-}
-
-async fn write_tcp_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), String> {
-    stream
-        .write_all(&encode_tcp_packet(frame))
-        .await
-        .map_err(|e| format!("TCP write failed: {e}"))
-}
-
-async fn read_tcp_frame(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| format!("TCP read length failed: {e}"))?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 8 * 1024 * 1024 {
-        return Err("TCP frame too large".to_string());
-    }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| format!("TCP read payload failed: {e}"))?;
-    Ok(buf)
-}
-
 #[derive(Default)]
 pub struct DesktopSessionManager {
     pub active_cancels: Mutex<Vec<oneshot::Sender<()>>>,
@@ -466,16 +413,19 @@ struct SendPeerState {
     id: String,
     name: String,
     identity: Option<EphemeralIdentity>,
-    cipher: Option<Arc<Aes256Gcm>>,
+    cipher: Option<Arc<SessionCipher>>,
     safety_code: Option<String>,
     send_seq: Arc<Mutex<u64>>,
     last_seq_by_role: HashMap<u32, u64>,
-    acked_by_file: Arc<Mutex<HashMap<u32, u64>>>,
-    ack_notify: Arc<Notify>,
     manifest_sent: bool,
     transferring: bool,
+    route_guard: Option<TcpV2RouteGuard>,
+    tcp_cancel_tx: Option<watch::Sender<bool>>,
+    tcp_auth_task: Option<tokio::task::JoinHandle<Result<Vec<(u32, tokio::net::TcpStream)>, String>>>,
+    avg_speed: Arc<std::sync::Mutex<f64>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_desktop_send(
     app: AppHandle,
     manager: Arc<DesktopSessionManager>,
@@ -485,6 +435,42 @@ pub async fn run_desktop_send(
     files: Vec<LocalFileEntry>,
     text: Option<String>,
     multi_recipient: bool,
+    embedded_port: Option<u16>,
+    wan_info: Option<WanPortInfo>,
+    tcp_router: TcpV2Router,
+    iroh_ticket_rx: watch::Receiver<Option<String>>,
+) -> Result<(), String> {
+    run_desktop_send_with_sink(
+        EventSink::from_app(app),
+        manager,
+        server_url,
+        join_code,
+        device_name,
+        files,
+        text,
+        multi_recipient,
+        embedded_port,
+        wan_info,
+        tcp_router,
+        iroh_ticket_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_desktop_send_with_sink(
+    sink: EventSink,
+    manager: Arc<DesktopSessionManager>,
+    server_url: String,
+    join_code: String,
+    device_name: String,
+    files: Vec<LocalFileEntry>,
+    text: Option<String>,
+    multi_recipient: bool,
+    embedded_port: Option<u16>,
+    wan_info: Option<WanPortInfo>,
+    tcp_router: TcpV2Router,
+    iroh_ticket_rx: watch::Receiver<Option<String>>,
 ) -> Result<(), String> {
     validate_ws_url(&server_url)?;
     let (mut cancel_rx, _session_guard) = manager.register_task().await;
@@ -492,11 +478,13 @@ pub async fn run_desktop_send(
     let room_id = derive_room_id(&join_code)?;
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
 
-    let (ws_stream, _) = connect_async(&server_url).await.map_err(|e| {
-        format!(
-            "WebSocket connect failed ({server_url}): {e}. Ensure the FreeSend server/app is running and reachable on the network."
-        )
-    })?;
+    let (ws_stream, _) = connect_async_with_config(&server_url, None, true)
+        .await
+        .map_err(|e| {
+            format!(
+                "WebSocket connect failed ({server_url}): {e}. Ensure the FreeSend server/app is running and reachable on the network."
+            )
+        })?;
     let (ws_write_raw, mut ws_read) = ws_stream.split();
     let (ws_tx, mut ws_rx) = mpsc::channel::<Message>(64);
 
@@ -509,22 +497,33 @@ pub async fn run_desktop_send(
         }
     });
 
-    // Optional local TCP listener for LAN-speed CLI/Desktop peers
-    let tcp_listener = TcpListener::bind("0.0.0.0:0").await.ok();
-    let tcp_port = tcp_listener
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    // Ephemeral TCP v2 listener sharing the embedded port's FSEND2 router
+    let eph_listener = TcpListener::bind("0.0.0.0:0").await.ok();
+    let eph_port = eph_listener
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
-    if let Some(listener) = tcp_listener {
+    if let Some(listener) = eph_listener {
+        let router_c = tcp_router.clone();
+        let mut eph_stop_rx = stop_rx.clone();
         tokio::spawn(async move {
             loop {
-                if listener.accept().await.is_err() {
-                    break;
+                tokio::select! {
+                    _ = eph_stop_rx.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((sock, _)) = res else { break; };
+                        let r = router_c.clone();
+                        tokio::spawn(async move {
+                            handle_embedded_fsend2_stream(sock, &r).await;
+                        });
+                    }
                 }
             }
         });
     }
-    let _ = tcp_port; // Reserved for LAN TCP endpoint advertisement when paired with CLI/Desktop
+    let tcp_v2_endpoints = build_tcp_candidates(eph_port, embedded_port, wan_info.as_ref());
 
     let join_msg = serde_json::json!({
         "type": "join",
@@ -542,13 +541,20 @@ pub async fn run_desktop_send(
 
     let mut peers: HashMap<String, SendPeerState> = HashMap::new();
     let files_arc = Arc::new(files);
-    let (stop_tx, stop_rx) = watch::channel(false);
+    let abort_flag = Arc::new(AtomicBool::new(false));
 
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                abort_flag.store(true, Ordering::Release);
                 let _ = stop_tx.send(true);
-                for peer in peers.values() {
+                for peer in peers.values_mut() {
+                    if let Some(ref tx) = peer.tcp_cancel_tx {
+                        let _ = tx.send(true);
+                    }
+                    if let Some(h) = peer.tcp_auth_task.take() {
+                        h.abort();
+                    }
                     if let Some(cipher) = &peer.cipher {
                         let mut seq_guard = peer.send_seq.lock().await;
                         let seq = *seq_guard;
@@ -563,7 +569,7 @@ pub async fn run_desktop_send(
                             0,
                             br#"{"kind":"cancel"}"#,
                         ) {
-                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc).into()));
+                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc)));
                         }
                     }
                 }
@@ -577,11 +583,21 @@ pub async fn run_desktop_send(
                         let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         if msg_type == "joined" {
                             if let Some(arr) = val.get("peers").and_then(|v| v.as_array()) {
+                                let iroh_ticket = iroh_ticket_rx.borrow().clone();
                                 for p in arr {
                                     if let Some(pid) = p.get("peerId").and_then(|v| v.as_str()) {
                                         let role = p.pointer("/clientInfo/role").and_then(|v| v.as_str()).unwrap_or("");
                                         if role != "sender" {
-                                            init_send_peer(&mut peers, pid, "Remote Peer", &ws_tx, &device_name).await;
+                                            init_send_peer(
+                                                &mut peers,
+                                                pid,
+                                                "Remote Peer",
+                                                &ws_tx,
+                                                &device_name,
+                                                &tcp_v2_endpoints,
+                                                iroh_ticket.as_deref(),
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -591,7 +607,17 @@ pub async fn run_desktop_send(
                                 let role = val.pointer("/clientInfo/role").and_then(|v| v.as_str()).unwrap_or("");
                                 if role != "sender" {
                                     let pname = val.pointer("/clientInfo/deviceName").and_then(|v| v.as_str()).unwrap_or("Remote Peer");
-                                    init_send_peer(&mut peers, pid, pname, &ws_tx, &device_name).await;
+                                    let iroh_ticket = iroh_ticket_rx.borrow().clone();
+                                    init_send_peer(
+                                        &mut peers,
+                                        pid,
+                                        pname,
+                                        &ws_tx,
+                                        &device_name,
+                                        &tcp_v2_endpoints,
+                                        iroh_ticket.as_deref(),
+                                    )
+                                    .await;
                                 }
                             }
                         } else if msg_type == "key-exchange" {
@@ -599,7 +625,17 @@ pub async fn run_desktop_send(
                             let role = val.pointer("/capabilities/role").and_then(|v| v.as_str()).unwrap_or("");
                             if role == "sender" { continue; }
                             let pname = val.pointer("/capabilities/deviceName").and_then(|v| v.as_str()).unwrap_or("Remote Peer");
-                            init_send_peer(&mut peers, from_id, pname, &ws_tx, &device_name).await;
+                            let iroh_ticket = iroh_ticket_rx.borrow().clone();
+                            init_send_peer(
+                                &mut peers,
+                                from_id,
+                                pname,
+                                &ws_tx,
+                                &device_name,
+                                &tcp_v2_endpoints,
+                                iroh_ticket.as_deref(),
+                            )
+                            .await;
                             let Some(remote_pub) = val.get("publicKeyBase64").and_then(|v| v.as_str()) else { continue; };
 
                             if let Some(peer) = peers.get_mut(from_id) {
@@ -612,9 +648,28 @@ pub async fn run_desktop_send(
                                             remote_pub,
                                             &join_code,
                                         )?;
-                                        peer.cipher = Some(Arc::new(derived.cipher));
+                                        let auth_key = derived.tcp_auth_key;
+                                        let sid = derived.session_id;
+                                        let (tcp_tx, mut tcp_rx) = mpsc::unbounded_channel();
+                                        let guard = tcp_router.register(sid, tcp_tx);
+                                        let (tcp_cancel_tx, mut tcp_cancel_rx) = watch::channel(false);
+                                        let auth_task = tokio::spawn(async move {
+                                            accept_authenticated_tcp_v2_streams(
+                                                &mut tcp_rx,
+                                                auth_key,
+                                                sid,
+                                                TCP_V2_STREAMS,
+                                                Duration::from_secs(3600),
+                                                &mut tcp_cancel_rx,
+                                            )
+                                            .await
+                                        });
+                                        peer.route_guard = Some(guard);
+                                        peer.tcp_cancel_tx = Some(tcp_cancel_tx);
+                                        peer.tcp_auth_task = Some(auth_task);
+                                        peer.cipher = Some(derived.cipher);
                                         peer.safety_code = Some(derived.safety_code.clone());
-                                        let _ = app.emit("freesend://send-event", serde_json::json!({
+                                        sink.emit("freesend://send-event", serde_json::json!({
                                             "kind": "peer-ready",
                                             "peerId": peer.id,
                                             "peerName": peer.name,
@@ -642,14 +697,21 @@ pub async fn run_desktop_send(
                                         *seq_guard += 1;
                                         drop(seq_guard);
                                         let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, ctrl.to_string().as_bytes())?;
-                                        let _ = ws_tx.send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc).into())).await;
+                                        let _ = ws_tx.send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc))).await;
                                     }
                                 }
                             }
                         } else if msg_type == "peer-left" {
                             if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
-                                peers.remove(pid);
-                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                                if let Some(mut peer) = peers.remove(pid) {
+                                    if let Some(ref tx) = peer.tcp_cancel_tx {
+                                        let _ = tx.send(true);
+                                    }
+                                    if let Some(h) = peer.tcp_auth_task.take() {
+                                        h.abort();
+                                    }
+                                }
+                                sink.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-left",
                                     "peerId": pid
                                 }));
@@ -662,8 +724,8 @@ pub async fn run_desktop_send(
                         let Some(cipher) = peer.cipher.clone() else { continue; };
                         let Ok(dec) = decrypt_frame(&cipher, frame, Some(&mut peer.last_seq_by_role)) else { continue; };
                         if dec.frame_type == FRAME_ACK {
-                            peer.acked_by_file.lock().await.insert(dec.meta_a, dec.meta_b);
-                            peer.ack_notify.notify_waiters();
+                            // Keep-alive compatibility for Web/CLI ACK frames
+                            continue;
                         } else if dec.frame_type == FRAME_CONTROL {
                             let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
                             let kind = ctrl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -678,45 +740,191 @@ pub async fn run_desktop_send(
                                             .collect()
                                     })
                                     .unwrap_or_default();
+                                let transport_req = ctrl
+                                    .get("transport")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("relay")
+                                    .to_string();
 
-                                let task_app = app.clone();
+                                let task_sink = sink.clone();
                                 let task_files = files_arc.clone();
                                 let task_ws = ws_tx.clone();
                                 let task_peer_id = peer.id.clone();
                                 let task_peer_name = peer.name.clone();
                                 let task_seq = peer.send_seq.clone();
-                                let task_acked = peer.acked_by_file.clone();
-                                let task_notify = peer.ack_notify.clone();
-                                let mut task_stop = stop_rx.clone();
+                                let task_stop = stop_rx.clone();
+                                let task_abort = abort_flag.clone();
+                                let task_avg_speed = peer.avg_speed.clone();
+                                let tcp_task_opt = peer.tcp_auth_task.take();
+                                let tcp_cancel_opt = peer.tcp_cancel_tx.take();
+                                let route_guard_opt = peer.route_guard.take();
 
                                 tokio::spawn(async move {
-                                    let _ = stream_files_rust(
-                                        &task_app,
-                                        &task_ws,
-                                        &task_peer_id,
-                                        &task_peer_name,
-                                        &cipher,
-                                        task_seq,
-                                        task_acked,
-                                        task_notify,
-                                        &mut task_stop,
-                                        &task_files,
-                                        total_bytes,
-                                        offsets,
-                                    ).await;
+                                    let _guard_keep = route_guard_opt;
+                                    let resumed_bytes: u64 = task_files
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, f)| offsets.get(&(i as u32)).copied().unwrap_or(0).min(f.size))
+                                        .sum();
+                                    let expected_newly_sent = total_bytes.saturating_sub(resumed_bytes);
+
+                                    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<FileDoneDigest>();
+                                    let fwd_ws = task_ws.clone();
+                                    let fwd_pid = task_peer_id.clone();
+                                    let fwd_cipher = cipher.clone();
+                                    let fwd_seq = task_seq.clone();
+                                    let fwd_handle = tokio::spawn(async move {
+                                        while let Some(d) = done_rx.recv().await {
+                                            let done_ctrl = serde_json::json!({
+                                                "kind": "file-done",
+                                                "fileIndex": d.file_index,
+                                                "sha256": d.sha256
+                                            });
+                                            let seq = {
+                                                let mut sg = fwd_seq.lock().await;
+                                                let v = *sg;
+                                                *sg += 1;
+                                                v
+                                            };
+                                            if let Ok(enc) = encrypt_frame(
+                                                &fwd_cipher,
+                                                FRAME_CONTROL,
+                                                ROLE_INITIATOR,
+                                                seq,
+                                                0,
+                                                0,
+                                                done_ctrl.to_string().as_bytes(),
+                                            ) {
+                                                let _ = fwd_ws
+                                                    .send(Message::Binary(wrap_relay_frame(Some(&fwd_pid), &enc)))
+                                                    .await;
+                                            }
+                                        }
+                                    });
+
+                                    let prog_sink = task_sink.clone();
+                                    let prog_pid = task_peer_id.clone();
+                                    let prog_pname = task_peer_name.clone();
+                                    let prog_cb = move |sent: u64, total: u64, speed: f64, rel_path: &str| {
+                                        prog_sink.emit(
+                                            "freesend://send-event",
+                                            serde_json::json!({
+                                                "kind": "progress",
+                                                "peerId": prog_pid,
+                                                "peerName": prog_pname,
+                                                "sentBytes": sent,
+                                                "totalBytes": total,
+                                                "speed": speed,
+                                                "file": rel_path,
+                                            }),
+                                        );
+                                    };
+
+                                    let xfer_started = Instant::now();
+                                    let send_res = if transport_req == "tcp-v2" {
+                                        task_sink.emit(
+                                            "freesend://send-event",
+                                            serde_json::json!({
+                                                "kind": "transport-update",
+                                                "peerId": task_peer_id,
+                                                "transport": "Direct 4x TCP P2P",
+                                            }),
+                                        );
+                                        match tcp_task_opt {
+                                            Some(h) => match tokio::time::timeout(Duration::from_secs(6), h).await {
+                                                Ok(Ok(Ok(pairs))) => {
+                                                    let write_halves: Vec<_> =
+                                                        pairs.into_iter().map(|(_, s)| s.into_split().1).collect();
+                                                    send_over_framed_streams(
+                                                        write_halves,
+                                                        cipher.clone(),
+                                                        &task_files,
+                                                        offsets,
+                                                        task_abort.clone(),
+                                                        task_stop.clone(),
+                                                        done_tx,
+                                                        prog_cb,
+                                                        |mut w| async move {
+                                                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut w).await;
+                                                        },
+                                                    )
+                                                    .await
+                                                }
+                                                Ok(Ok(Err(e))) => Err(e),
+                                                Ok(Err(e)) => Err(format!("TCP accept panicked: {e}")),
+                                                Err(_) => Err("Timed out awaiting direct TCP streams".to_string()),
+                                            },
+                                            None => Err("Missing direct TCP acceptor".to_string()),
+                                        }
+                                    } else {
+                                        if let Some(ref tx) = tcp_cancel_opt {
+                                            let _ = tx.send(true);
+                                        }
+                                        if let Some(h) = tcp_task_opt {
+                                            h.abort();
+                                        }
+                                        stream_files_ws_pipelined(
+                                            &task_ws,
+                                            &task_peer_id,
+                                            cipher.clone(),
+                                            &task_files,
+                                            offsets,
+                                            task_abort.clone(),
+                                            task_stop.clone(),
+                                            done_tx,
+                                            prog_cb,
+                                        )
+                                        .await
+                                    };
+
+                                    let _ = fwd_handle.await;
+                                    let elapsed = xfer_started.elapsed().as_secs_f64().max(0.01);
+                                    *task_avg_speed.lock().unwrap() = (expected_newly_sent as f64) / elapsed;
+
+                                    if send_res.is_ok() && !*task_stop.borrow() && !task_abort.load(Ordering::Acquire) {
+                                        let seq = {
+                                            let mut sg = task_seq.lock().await;
+                                            let v = *sg;
+                                            *sg += 1;
+                                            v
+                                        };
+                                        let end_ctrl = serde_json::json!({ "kind": "transfer-complete" });
+                                        if let Ok(enc) = encrypt_frame(
+                                            &cipher,
+                                            FRAME_CONTROL,
+                                            ROLE_INITIATOR,
+                                            seq,
+                                            0,
+                                            0,
+                                            end_ctrl.to_string().as_bytes(),
+                                        ) {
+                                            let _ = task_ws
+                                                .send(Message::Binary(wrap_relay_frame(Some(&task_peer_id), &enc)))
+                                                .await;
+                                        }
+                                    }
                                 });
-                            } else if kind == "cancel" {
-                                peers.remove(&peer_id);
-                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                            } else if kind == "cancel" || kind == "decline" {
+                                if let Some(mut removed) = peers.remove(&peer_id) {
+                                    if let Some(ref tx) = removed.tcp_cancel_tx {
+                                        let _ = tx.send(true);
+                                    }
+                                    if let Some(h) = removed.tcp_auth_task.take() {
+                                        h.abort();
+                                    }
+                                }
+                                sink.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-left",
                                     "peerId": peer_id
                                 }));
                             } else if kind == "transfer-ack" {
-                                let _ = app.emit("freesend://send-event", serde_json::json!({
+                                let avg_speed = *peer.avg_speed.lock().unwrap();
+                                sink.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-complete",
                                     "peerId": peer.id,
                                     "peerName": peer.name,
-                                    "totalBytes": total_bytes
+                                    "totalBytes": total_bytes,
+                                    "avgSpeed": avg_speed,
                                 }));
                             }
                         }
@@ -728,8 +936,9 @@ pub async fn run_desktop_send(
         }
     }
 
+    abort_flag.store(true, Ordering::Release);
     let _ = stop_tx.send(true);
-    let _ = tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let _ = tokio::time::sleep(Duration::from_millis(60)).await;
     drop(ws_tx);
     writer_task.abort();
     Ok(())
@@ -741,21 +950,28 @@ async fn init_send_peer(
     peer_name: &str,
     ws_tx: &mpsc::Sender<Message>,
     device_name: &str,
+    tcp_v2_endpoints: &[String],
+    iroh_ticket: Option<&str>,
 ) {
     if peers.contains_key(peer_id) {
         return;
     }
     let Ok(ident) = create_ephemeral_keypair() else { return; };
+    let mut caps = serde_json::json!({
+        "deviceName": device_name,
+        "role": "sender",
+        "supportsWebRTC": false,
+        "isDesktop": true,
+        "tcpV2Endpoints": tcp_v2_endpoints,
+    });
+    if let Some(t) = iroh_ticket {
+        caps["irohTicket"] = serde_json::Value::String(t.to_string());
+    }
     let msg = serde_json::json!({
         "type": "key-exchange",
         "to": peer_id,
         "publicKeyBase64": ident.public_key_b64,
-        "capabilities": {
-            "deviceName": device_name,
-            "role": "sender",
-            "supportsWebRTC": false,
-            "isDesktop": true
-        }
+        "capabilities": caps,
     });
     let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
     peers.insert(
@@ -768,269 +984,97 @@ async fn init_send_peer(
             safety_code: None,
             send_seq: Arc::new(Mutex::new(1)),
             last_seq_by_role: HashMap::new(),
-            acked_by_file: Arc::new(Mutex::new(HashMap::new())),
-            ack_notify: Arc::new(Notify::new()),
             manifest_sent: false,
             transferring: false,
+            route_guard: None,
+            tcp_cancel_tx: None,
+            tcp_auth_task: None,
+            avg_speed: Arc::new(std::sync::Mutex::new(0.0)),
         },
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_files_rust(
-    app: &AppHandle,
+async fn stream_files_ws_pipelined(
     ws_tx: &mpsc::Sender<Message>,
     peer_id: &str,
-    peer_name: &str,
-    cipher: &Aes256Gcm,
-    send_seq: Arc<Mutex<u64>>,
-    acked_by_file: Arc<Mutex<HashMap<u32, u64>>>,
-    ack_notify: Arc<Notify>,
-    stop_rx: &mut watch::Receiver<bool>,
+    cipher: Arc<SessionCipher>,
     files: &[LocalFileEntry],
-    total_bytes: u64,
     offsets: HashMap<u32, u64>,
+    abort_flag: Arc<AtomicBool>,
+    stop_rx: watch::Receiver<bool>,
+    file_done_tx: mpsc::UnboundedSender<FileDoneDigest>,
+    progress_cb: impl Fn(u64, u64, f64, &str) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    let started = Instant::now();
-    let mut total_sent: u64 = 0;
-    let mut newly_sent: u64 = 0;
-    let mut buf = vec![0u8; NATIVE_CHUNK_SIZE];
-    let mut last_emit = Instant::now();
-
-    for (idx, f) in files.iter().enumerate() {
-        if *stop_rx.borrow() {
-            return Ok(());
+    let mut relay_hdr = [0u8; 9];
+    if let Ok(raw_id) = hex::decode(peer_id) {
+        if raw_id.len() == 8 {
+            relay_hdr[0] = 0x01;
+            relay_hdr[1..9].copy_from_slice(&raw_id);
         }
-        let file_index = idx as u32;
-        let resume_off = offsets.get(&file_index).copied().unwrap_or(0).min(f.size);
-        let path = Path::new(&f.full_path);
-        let mut hasher = hash_file_prefix(path, resume_off).await?;
-        if resume_off > 0 {
-            total_sent += resume_off;
-            acked_by_file.lock().await.insert(file_index, resume_off);
-        }
+    }
+    let prefix_bytes = 9 + HEADER_SIZE;
+    let ws_tx_c = ws_tx.clone();
+    let cipher_c = cipher;
+    let abort_c = abort_flag.clone();
 
-        let mut file = File::open(path)
-            .await
-            .map_err(|e| format!("Cannot open {}: {e}", f.full_path))?;
-        if resume_off > 0 {
-            file.seek(std::io::SeekFrom::Start(resume_off))
-                .await
-                .map_err(|e| format!("Seek failed: {e}"))?;
-        }
-        let mut reader = BufReader::with_capacity(DISK_IO_BUFFER_BYTES, file);
-
-        let mut offset = resume_off;
-        while offset < f.size {
-            if *stop_rx.borrow() {
-                return Ok(());
-            }
-            loop {
-                let acked = acked_by_file.lock().await.get(&file_index).copied().unwrap_or(0);
-                if offset.saturating_sub(acked) < NATIVE_WINDOW_BYTES {
-                    break;
+    run_pipelined_send(
+        files,
+        offsets,
+        WS_CHUNK_SIZE,
+        1,
+        prefix_bytes,
+        12,
+        abort_flag,
+        stop_rx,
+        file_done_tx,
+        progress_cb,
+        move |_wid, work_rx, pool, on_sent| {
+            let tx = ws_tx_c.clone();
+            let c = cipher_c.clone();
+            let ab = abort_c.clone();
+            async move {
+                let mut seq: u64 = 1;
+                loop {
+                    let work = {
+                        let mut rx = work_rx.lock().await;
+                        rx.recv().await
+                    };
+                    let Some(mut item) = work else {
+                        break;
+                    };
+                    if ab.load(Ordering::Acquire) {
+                        pool.give(item.buf);
+                        break;
+                    }
+                    let (_start, frame_len) = seal_frame_in_place(
+                        &c,
+                        FRAME_CHUNK,
+                        ROLE_DATA_STREAM_BASE,
+                        seq,
+                        item.file_index,
+                        item.offset,
+                        &mut item.buf,
+                        prefix_bytes,
+                        item.len,
+                        false,
+                    )?;
+                    seq += 1;
+                    item.buf[0..9].copy_from_slice(&relay_hdr);
+                    let pkt = item.buf[0..9 + frame_len].to_vec();
+                    let rel = item.rel_path;
+                    let len = item.len as u64;
+                    pool.give(item.buf);
+                    tx.send(Message::Binary(pkt))
+                        .await
+                        .map_err(|_| "Relay closed".to_string())?;
+                    on_sent(len, &rel);
                 }
-                tokio::select! {
-                    _ = stop_rx.changed() => return Ok(()),
-                    _ = tokio::time::timeout(std::time::Duration::from_millis(50), ack_notify.notified()) => {}
-                }
+                Ok(())
             }
-
-            let to_read = ((f.size - offset) as usize).min(NATIVE_CHUNK_SIZE);
-            let n = reader
-                .read(&mut buf[..to_read])
-                .await
-                .map_err(|e| format!("Read failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            let slice = &buf[..n];
-            hasher.update(slice);
-
-            let mut seq_guard = send_seq.lock().await;
-            let seq = *seq_guard;
-            *seq_guard += 1;
-            drop(seq_guard);
-
-            let enc = encrypt_frame(cipher, FRAME_CHUNK, ROLE_INITIATOR, seq, file_index, offset, slice)?;
-            ws_tx
-                .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
-                .await
-                .map_err(|_| "Relay closed".to_string())?;
-
-            offset += n as u64;
-            total_sent += n as u64;
-            newly_sent += n as u64;
-
-            if last_emit.elapsed().as_millis() >= 120 || total_sent == total_bytes {
-                last_emit = Instant::now();
-                let secs = started.elapsed().as_secs_f64().max(0.05);
-                let _ = app.emit(
-                    "freesend://send-event",
-                    serde_json::json!({
-                        "kind": "progress",
-                        "peerId": peer_id,
-                        "peerName": peer_name,
-                        "sentBytes": total_sent,
-                        "totalBytes": total_bytes,
-                        "speed": (newly_sent as f64) / secs,
-                        "file": f.relative_path,
-                    }),
-                );
-            }
-        }
-
-        let sha256 = hex::encode(hasher.finalize());
-        let mut seq_guard = send_seq.lock().await;
-        let seq = *seq_guard;
-        *seq_guard += 1;
-        drop(seq_guard);
-        let done_ctrl = serde_json::json!({
-            "kind": "file-done",
-            "fileIndex": file_index,
-            "sha256": sha256
-        });
-        let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, done_ctrl.to_string().as_bytes())?;
-        ws_tx
-            .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
-            .await
-            .map_err(|_| "Relay closed".to_string())?;
-    }
-
-    let mut seq_guard = send_seq.lock().await;
-    let seq = *seq_guard;
-    *seq_guard += 1;
-    drop(seq_guard);
-    let end_ctrl = serde_json::json!({ "kind": "transfer-complete" });
-    let enc = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, end_ctrl.to_string().as_bytes())?;
-    let _ = ws_tx
-        .send(Message::Binary(wrap_relay_frame(Some(peer_id), &enc).into()))
-        .await;
-
-    Ok(())
-}
-
-pub(crate) struct OpenReceiveWriter {
-    pub(crate) writer: BufWriter<File>,
-    pub(crate) part_path: PathBuf,
-    pub(crate) final_path: PathBuf,
-    pub(crate) hasher: Sha256,
-}
-
-pub(crate) async fn prepare_resume_writers(
-    out_dir: &Path,
-    manifest: &[ManifestFile],
-    writers: &mut HashMap<u32, OpenReceiveWriter>,
-    file_received: &mut HashMap<u32, u64>,
-    received_total: &mut u64,
-) -> Result<HashMap<String, u64>, String> {
-    let mut offsets: HashMap<String, u64> = HashMap::new();
-    for (i, f) in manifest.iter().enumerate() {
-        let final_path = sanitize_output_path(out_dir, &f.relative_path)?;
-        let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
-        if let Ok(meta) = fs::metadata(&part_path).await {
-            if meta.is_file() && meta.len() > 0 && meta.len() < f.size {
-                let off = meta.len();
-                let hasher = hash_file_prefix(&part_path, off).await?;
-                let file = OpenOptions::new()
-                    .append(true)
-                    .open(&part_path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                writers.insert(
-                    i as u32,
-                    OpenReceiveWriter {
-                        writer: BufWriter::with_capacity(DISK_IO_BUFFER_BYTES, file),
-                        part_path,
-                        final_path,
-                        hasher,
-                    },
-                );
-                file_received.insert(i as u32, off);
-                *received_total += off;
-                offsets.insert(i.to_string(), off);
-            }
-        }
-    }
-    Ok(offsets)
-}
-
-pub(crate) async fn finalize_received_file(
-    writers: &mut HashMap<u32, OpenReceiveWriter>,
-    file_received: &HashMap<u32, u64>,
-    manifest: &[ManifestFile],
-    idx: u32,
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    if let Some(meta) = manifest.get(idx as usize) {
-        let actual_len = file_received.get(&idx).copied().unwrap_or(0);
-        if actual_len != meta.size {
-            return Err(format!("Size mismatch on {}", meta.relative_path));
-        }
-    }
-    if let Some(mut entry) = writers.remove(&idx) {
-        entry.writer.flush().await.map_err(|e| e.to_string())?;
-        drop(entry.writer);
-        if let Some(expected) = expected_sha256 {
-            let actual = hex::encode(entry.hasher.finalize());
-            if actual != expected {
-                return Err(format!("SHA-256 mismatch on {}", entry.final_path.display()));
-            }
-        }
-        fs::rename(&entry.part_path, &entry.final_path)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn write_received_chunk(
-    out_dir: &Path,
-    writers: &mut HashMap<u32, OpenReceiveWriter>,
-    file_received: &mut HashMap<u32, u64>,
-    received_total: &mut u64,
-    meta: &ManifestFile,
-    idx: u32,
-    offset: u64,
-    data: &[u8],
-) -> Result<u64, String> {
-    let expected_off = file_received.get(&idx).copied().unwrap_or(0);
-    if offset != expected_off || expected_off.saturating_add(data.len() as u64) > meta.size {
-        return Err("Invalid chunk offset or declared size exceeded".to_string());
-    }
-    if !writers.contains_key(&idx) {
-        let final_path = sanitize_output_path(out_dir, &meta.relative_path)?;
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
-        }
-        let part_path = PathBuf::from(format!("{}.freesend-part", final_path.display()));
-        let file = File::create(&part_path).await.map_err(|e| e.to_string())?;
-        writers.insert(
-            idx,
-            OpenReceiveWriter {
-                writer: BufWriter::with_capacity(DISK_IO_BUFFER_BYTES, file),
-                part_path,
-                final_path,
-                hasher: Sha256::new(),
-            },
-        );
-    }
-
-    if let Some(entry) = writers.get_mut(&idx) {
-        entry.hasher.update(data);
-        entry.writer.write_all(data).await.map_err(|e| e.to_string())?;
-    }
-
-    let done = expected_off + data.len() as u64;
-    file_received.insert(idx, done);
-    *received_total += data.len() as u64;
-    Ok(done)
-}
-
-pub(crate) async fn flush_partial_writers(writers: &mut HashMap<u32, OpenReceiveWriter>) {
-    for (_, mut entry) in writers.drain() {
-        let _ = entry.writer.flush().await;
-    }
+        },
+    )
+    .await
 }
 
 fn is_loopback_ws_url(url_str: &str) -> bool {
@@ -1051,7 +1095,7 @@ async fn discover_lan_sender_ws_url(room_id: &str) -> Option<String> {
     let _ = sock.send_to(query.as_bytes(), target).await;
 
     let mut buf = [0u8; 128];
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1075,6 +1119,27 @@ async fn discover_lan_sender_ws_url(room_id: &str) -> Option<String> {
 
 pub async fn run_desktop_receive(
     app: AppHandle,
+    manager: Arc<DesktopSessionManager>,
+    server_url: String,
+    candidate_urls: Vec<String>,
+    code_or_url: String,
+    default_out_dir: String,
+    device_name: String,
+) -> Result<(), String> {
+    run_desktop_receive_with_sink(
+        EventSink::from_app(app),
+        manager,
+        server_url,
+        candidate_urls,
+        code_or_url,
+        default_out_dir,
+        device_name,
+    )
+    .await
+}
+
+pub(crate) async fn run_desktop_receive_with_sink(
+    sink: EventSink,
     manager: Arc<DesktopSessionManager>,
     server_url: String,
     candidate_urls: Vec<String>,
@@ -1107,12 +1172,19 @@ pub async fn run_desktop_receive(
     }
 
     let mut connected_ws = None;
+    let mut connected_url = String::new();
     let mut last_err = String::new();
     for (idx, candidate) in urls_to_try.iter().enumerate() {
         let timeout_ms = if idx + 1 < urls_to_try.len() { 1800 } else { 8000 };
-        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect_async(candidate)).await {
+        match tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            connect_async_with_config(candidate.as_str(), None, true),
+        )
+        .await
+        {
             Ok(Ok((ws_stream, _))) => {
                 connected_ws = Some(ws_stream);
+                connected_url = candidate.clone();
                 break;
             }
             Ok(Err(e)) => {
@@ -1149,35 +1221,41 @@ pub async fn run_desktop_receive(
     let mut identity = Some(create_ephemeral_keypair()?);
     let mut sent_key = false;
     let mut sender_peer_id: Option<String> = None;
-    let mut cipher: Option<Aes256Gcm> = None;
+    let mut cipher: Option<Arc<SessionCipher>> = None;
+    let mut tcp_auth_key: Option<[u8; 32]> = None;
+    let mut tcp_session_id: Option<[u8; 16]> = None;
+    let mut peer_tcp_v2_endpoints: Vec<String> = Vec::new();
+    let mut peer_iroh_ticket: Option<String> = None;
+
     let mut send_seq: u64 = 1;
     let mut last_seq_by_role: HashMap<u32, u64> = HashMap::new();
 
-    let mut manifest: Vec<ManifestFile> = Vec::new();
-    let mut manifest_accepted = false;
-    let mut completed_ok = false;
-    let mut total_bytes: u64 = 0;
-    let mut received_total: u64 = 0;
-    let mut newly_received: u64 = 0;
-    let mut out_dir = PathBuf::from(default_out_dir);
-    let mut writers: HashMap<u32, OpenReceiveWriter> = HashMap::new();
-    let mut file_received: HashMap<u32, u64> = HashMap::new();
+    let mut out_dir = PathBuf::from(&default_out_dir);
+    let mut recv_pipe_opt: Option<ReceivePipelineHandle> = None;
+    let mut tcp_recv_joins: Vec<tokio::task::JoinHandle<Result<(), String>>> = Vec::new();
+    let (recv_stop_tx, recv_stop_rx) = watch::channel(false);
+    let recv_abort_flag = Arc::new(AtomicBool::new(false));
+    let mut file_received_ws: HashMap<u32, u64> = HashMap::new();
     let mut chunks_since_ack: HashMap<u32, usize> = HashMap::new();
-    let mut started = Instant::now();
-    let mut last_emit = Instant::now();
+    let mut transfer_started = Instant::now();
+    let mut resumed_bytes_total: u64 = 0;
 
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                let _ = recv_stop_tx.send(true);
+                if let Some(ref rp) = recv_pipe_opt {
+                    rp.abort();
+                }
                 if let Some(ref c) = cipher {
                     if let Ok(enc) = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, br#"{"kind":"cancel"}"#) {
                         let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(250),
-                            ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())),
+                            Duration::from_millis(250),
+                            ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))),
                         ).await;
                     }
                 }
-                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                sink.emit("freesend://recv-event", serde_json::json!({
                     "kind": "cancelled",
                     "message": "Transfer cancelled"
                 }));
@@ -1185,12 +1263,14 @@ pub async fn run_desktop_receive(
             }
             maybe_msg = ws_read.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
-                    if !completed_ok {
-                        let _ = app.emit("freesend://recv-event", serde_json::json!({
-                            "kind": "cancelled",
-                            "message": "Sender disconnected"
-                        }));
+                    let _ = recv_stop_tx.send(true);
+                    if let Some(ref rp) = recv_pipe_opt {
+                        rp.abort();
                     }
+                    sink.emit("freesend://recv-event", serde_json::json!({
+                        "kind": "cancelled",
+                        "message": "Sender disconnected"
+                    }));
                     break;
                 };
                 match msg {
@@ -1198,13 +1278,16 @@ pub async fn run_desktop_receive(
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
                         let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         if msg_type == "room-full" {
-                            let _ = app.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": "Room is full" }));
-                            completed_ok = true;
+                            sink.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": "Room is full" }));
                             break;
                         } else if msg_type == "peer-left" {
                             let left_id = val.get("peerId").and_then(|v| v.as_str()).unwrap_or("");
-                            if sender_peer_id.as_deref() == Some(left_id) && !completed_ok {
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                            if sender_peer_id.as_deref() == Some(left_id) {
+                                let _ = recv_stop_tx.send(true);
+                                if let Some(ref rp) = recv_pipe_opt {
+                                    rp.abort();
+                                }
+                                sink.emit("freesend://recv-event", serde_json::json!({
                                     "kind": "cancelled",
                                     "message": "Transfer cancelled by sender"
                                 }));
@@ -1258,6 +1341,16 @@ pub async fn run_desktop_receive(
                             let pname = val.pointer("/capabilities/deviceName").and_then(|v| v.as_str()).unwrap_or("Sender");
                             sender_peer_id = Some(from_id.to_string());
 
+                            if let Some(eps) = val.pointer("/capabilities/tcpV2Endpoints").and_then(|v| v.as_array()) {
+                                peer_tcp_v2_endpoints = eps
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect();
+                            }
+                            if let Some(t) = val.pointer("/capabilities/irohTicket").and_then(|v| v.as_str()) {
+                                peer_iroh_ticket = Some(t.to_string());
+                            }
+
                             if let Some(ident) = identity.take() {
                                 if !sent_key {
                                     sent_key = true;
@@ -1270,8 +1363,10 @@ pub async fn run_desktop_receive(
                                     let _ = ws_write.send(Message::Text(ke.to_string().into())).await;
                                 }
                                 let derived = derive_session_key(ident.secret, &ident.public_key_b64, remote_pub, &join_code)?;
+                                tcp_auth_key = Some(derived.tcp_auth_key);
+                                tcp_session_id = Some(derived.session_id);
                                 cipher = Some(derived.cipher);
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                sink.emit("freesend://recv-event", serde_json::json!({
                                     "kind": "ready",
                                     "peerName": pname,
                                     "safetyCode": derived.safety_code,
@@ -1288,17 +1383,17 @@ pub async fn run_desktop_receive(
                         if dec.frame_type == FRAME_CONTROL {
                             let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
                             let kind = ctrl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "manifest" {
-                                manifest = ctrl.get("files")
+                            if kind == "manifest" && recv_pipe_opt.is_none() {
+                                let manifest = ctrl.get("files")
                                     .and_then(|v| serde_json::from_value::<Vec<ManifestFile>>(v.clone()).ok())
                                     .unwrap_or_default();
-                                total_bytes = manifest.iter().map(|f| f.size).sum();
+                                let total_bytes: u64 = manifest.iter().map(|f| f.size).sum();
                                 let text = ctrl.get("text").and_then(|v| v.as_str());
 
                                 let (acc_tx, acc_rx) = oneshot::channel::<String>();
                                 *manager.pending_accept.lock().await = Some(acc_tx);
 
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                sink.emit("freesend://recv-event", serde_json::json!({
                                     "kind": "manifest",
                                     "files": manifest,
                                     "text": text,
@@ -1306,13 +1401,15 @@ pub async fn run_desktop_receive(
                                 }));
 
                                 if manifest.is_empty() {
-                                    completed_ok = true;
+                                    let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
+                                    let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
+                                    let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
                                     break;
                                 }
 
                                 let chosen_dir = tokio::select! {
                                     _ = &mut cancel_rx => {
-                                        let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                        sink.emit("freesend://recv-event", serde_json::json!({
                                             "kind": "cancelled",
                                             "message": "Transfer cancelled"
                                         }));
@@ -1323,129 +1420,241 @@ pub async fn run_desktop_receive(
                                         Err(_) => {
                                             let dec_msg = serde_json::json!({ "kind": "decline" });
                                             let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, dec_msg.to_string().as_bytes())?;
-                                            let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
-                                            completed_ok = true;
+                                            let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
                                             break;
                                         }
                                     }
                                 };
 
                                 out_dir = PathBuf::from(chosen_dir);
-                                fs::create_dir_all(&out_dir).await.map_err(|e| e.to_string())?;
-
-                                // Detect partial .freesend-part files for cross-reconnect resume
-                                let offsets = prepare_resume_writers(
-                                    &out_dir,
-                                    &manifest,
-                                    &mut writers,
-                                    &mut file_received,
-                                    &mut received_total,
-                                )
-                                .await?;
-
-                                started = Instant::now();
-                                manifest_accepted = true;
-                                let acc_msg = serde_json::json!({ "kind": "accept", "offsets": offsets });
-                                let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
-                                send_seq += 1;
-                                ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await.map_err(|e| e.to_string())?;
-                            } else if kind == "file-done" {
-                                if !manifest_accepted { continue; }
-                                let idx = ctrl.get("fileIndex").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                if let Err(msg) = finalize_received_file(
-                                    &mut writers,
-                                    &file_received,
-                                    &manifest,
-                                    idx,
-                                    ctrl.get("sha256").and_then(|v| v.as_str()),
-                                )
+                                let out_dir_c = out_dir.clone();
+                                let manifest_c = manifest.clone();
+                                let (resume_u32, offsets_json, resumed) = tokio::task::spawn_blocking(move || {
+                                    std::fs::create_dir_all(&out_dir_c).map_err(|e| e.to_string())?;
+                                    scan_resume_offsets(&out_dir_c, &manifest_c)
+                                })
                                 .await
-                                {
-                                    let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                        "kind": "error",
-                                        "message": msg
-                                    }));
-                                    break;
+                                .map_err(|e| format!("Resume scan panicked: {e}"))??;
+                                resumed_bytes_total = resumed;
+
+                                let direct_tcp = match (tcp_auth_key, tcp_session_id) {
+                                    (Some(ak), Some(sid)) if !peer_tcp_v2_endpoints.is_empty() => {
+                                        connect_tcp_v2_streams(&peer_tcp_v2_endpoints, ak, sid, TCP_V2_STREAMS).await
+                                    }
+                                    _ => None,
+                                };
+
+                                // If direct TCP cannot reach the remote sender over WAN relay, hand off to iroh hole-punched QUIC
+                                if direct_tcp.is_none() && !is_loopback_ws_url(&connected_url) {
+                                    if let Some(ticket) = peer_iroh_ticket.take() {
+                                        let dec_msg = serde_json::json!({ "kind": "decline" });
+                                        let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, dec_msg.to_string().as_bytes())?;
+                                        let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
+                                        drop(ws_write);
+                                        drop(ws_read);
+                                        return crate::p2p_iroh::run_iroh_receive_with_task(
+                                            sink,
+                                            manager,
+                                            ticket,
+                                            join_code,
+                                            default_out_dir,
+                                            device_name,
+                                            cancel_rx,
+                                            Some(out_dir),
+                                            false,
+                                        )
+                                        .await;
+                                    }
                                 }
-                                let acked = file_received.get(&idx).copied().unwrap_or(0);
-                                let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, acked, &[])?;
-                                send_seq += 1;
-                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+
+                                transfer_started = Instant::now();
+                                let sink_prog = sink.clone();
+                                let prog_cb = move |received: u64, total: u64, speed: f64, rel_path: &str| {
+                                    sink_prog.emit(
+                                        "freesend://recv-event",
+                                        serde_json::json!({
+                                            "kind": "progress",
+                                            "receivedBytes": received,
+                                            "totalBytes": total,
+                                            "speed": speed,
+                                            "file": rel_path,
+                                        }),
+                                    );
+                                };
+
+                                if let Some(tcp_pairs) = direct_tcp {
+                                    sink.emit("freesend://recv-event", serde_json::json!({
+                                        "kind": "transport-update",
+                                        "transport": "Direct 4x TCP P2P",
+                                    }));
+                                    let pipe = ReceivePipelineHandle::start(
+                                        out_dir.clone(),
+                                        manifest.clone(),
+                                        resume_u32,
+                                        TCP_V2_STREAMS,
+                                        NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
+                                        recv_abort_flag.clone(),
+                                        prog_cb,
+                                    );
+                                    let tcp_reads: Vec<_> =
+                                        tcp_pairs.into_iter().map(|(_, s)| s.into_split().0).collect();
+                                    tcp_recv_joins = spawn_framed_receivers(
+                                        tcp_reads,
+                                        c.clone(),
+                                        &pipe,
+                                        recv_stop_rx.clone(),
+                                    );
+                                    recv_pipe_opt = Some(pipe);
+
+                                    let acc_msg = serde_json::json!({
+                                        "kind": "accept",
+                                        "offsets": offsets_json,
+                                        "transport": "tcp-v2",
+                                        "streams": TCP_V2_STREAMS,
+                                    });
+                                    let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
+                                    send_seq += 1;
+                                    ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await.map_err(|e| e.to_string())?;
+                                } else {
+                                    for (&idx, &off) in &resume_u32 {
+                                        file_received_ws.insert(idx, off);
+                                    }
+                                    let pipe = ReceivePipelineHandle::start(
+                                        out_dir.clone(),
+                                        manifest.clone(),
+                                        resume_u32,
+                                        1,
+                                        NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
+                                        recv_abort_flag.clone(),
+                                        prog_cb,
+                                    );
+                                    recv_pipe_opt = Some(pipe);
+
+                                    let acc_msg = serde_json::json!({ "kind": "accept", "offsets": offsets_json });
+                                    let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
+                                    send_seq += 1;
+                                    ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await.map_err(|e| e.to_string())?;
+                                }
+                            } else if kind == "file-done" {
+                                if let Some(ref pipe) = recv_pipe_opt {
+                                    let idx = ctrl.get("fileIndex").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                    if let Some(sha) = ctrl.get("sha256").and_then(|v| v.as_str()) {
+                                        let _ = pipe.file_done_tx.send(FileDoneDigest {
+                                            file_index: idx,
+                                            sha256: sha.to_string(),
+                                        });
+                                    }
+                                    if tcp_recv_joins.is_empty() {
+                                        let acked = file_received_ws.get(&idx).copied().unwrap_or(0);
+                                        let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, acked, &[])?;
+                                        send_seq += 1;
+                                        let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
+                                    }
+                                }
                             } else if kind == "cancel" {
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
+                                let _ = recv_stop_tx.send(true);
+                                if let Some(ref rp) = recv_pipe_opt {
+                                    rp.abort();
+                                }
+                                sink.emit("freesend://recv-event", serde_json::json!({
                                     "kind": "cancelled",
                                     "message": "Transfer cancelled by sender"
                                 }));
                                 break;
                             } else if kind == "transfer-complete" {
-                                completed_ok = true;
-                                let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
-                                let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
-                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                    "kind": "complete",
-                                    "outDir": out_dir.to_string_lossy(),
-                                    "totalBytes": received_total
-                                }));
+                                for j in tcp_recv_joins.drain(..) {
+                                    match j.await {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => {
+                                            let _ = recv_stop_tx.send(true);
+                                            if let Some(rp) = recv_pipe_opt.take() {
+                                                rp.abort();
+                                            }
+                                            sink.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": e }));
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let _ = recv_stop_tx.send(true);
+                                            if let Some(rp) = recv_pipe_opt.take() {
+                                                rp.abort();
+                                            }
+                                            sink.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": format!("TCP receiver panicked: {e}") }));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(pipe) = recv_pipe_opt.take() {
+                                    match pipe.finish().await {
+                                        Ok(received_total) => {
+                                            let elapsed = transfer_started.elapsed().as_secs_f64().max(0.01);
+                                            let avg_speed = (received_total.saturating_sub(resumed_bytes_total) as f64) / elapsed;
+                                            let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
+                                            let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
+                                            let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
+                                            sink.emit("freesend://recv-event", serde_json::json!({
+                                                "kind": "complete",
+                                                "outDir": out_dir.to_string_lossy(),
+                                                "totalBytes": received_total,
+                                                "avgSpeed": avg_speed,
+                                            }));
+                                        }
+                                        Err(msg) => {
+                                            sink.emit("freesend://recv-event", serde_json::json!({
+                                                "kind": "error",
+                                                "message": msg
+                                            }));
+                                        }
+                                    }
+                                }
                                 break;
                             }
                         } else if dec.frame_type == FRAME_CHUNK {
-                            if !manifest_accepted { continue; }
+                            let Some(ref pipe) = recv_pipe_opt else { continue; };
                             let idx = dec.meta_a;
-                            let Some(meta) = manifest.get(idx as usize) else { continue; };
-                            let done = match write_received_chunk(
-                                &out_dir,
-                                &mut writers,
-                                &mut file_received,
-                                &mut received_total,
-                                meta,
-                                idx,
-                                dec.meta_b,
-                                &dec.plaintext,
-                            )
-                            .await
-                            {
-                                Ok(d) => d,
-                                Err(msg) => {
-                                    let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                        "kind": "error",
-                                        "message": msg
-                                    }));
-                                    break;
-                                }
+                            let Some(mut buf) = pipe.stream_pools[0].take_async().await else {
+                                break;
                             };
-
-                            newly_received += dec.plaintext.len() as u64;
+                            let plen = dec.plaintext.len();
+                            if buf.len() < plen {
+                                buf.resize(plen, 0);
+                            }
+                            buf[..plen].copy_from_slice(&dec.plaintext);
+                            let done = dec.meta_b + plen as u64;
+                            file_received_ws.insert(idx, done);
+                            if pipe
+                                .chunk_tx
+                                .send(RecvChunkWork {
+                                    stream_idx: 0,
+                                    file_index: idx,
+                                    offset: dec.meta_b,
+                                    plain_start: 0,
+                                    plain_end: plen,
+                                    buf,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                             let since_ack = chunks_since_ack.get(&idx).copied().unwrap_or(0) + 1;
                             if since_ack >= NATIVE_ACK_INTERVAL_CHUNKS {
                                 chunks_since_ack.insert(idx, 0);
                                 let enc = encrypt_frame(c, FRAME_ACK, ROLE_RESPONDER, send_seq, idx, done, &[])?;
                                 send_seq += 1;
-                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc).into())).await;
+                                let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
                             } else {
                                 chunks_since_ack.insert(idx, since_ack);
-                            }
-
-                            if last_emit.elapsed().as_millis() >= 120 || received_total == total_bytes {
-                                last_emit = Instant::now();
-                                let secs = started.elapsed().as_secs_f64().max(0.05);
-                                let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                    "kind": "progress",
-                                    "receivedBytes": received_total,
-                                    "totalBytes": total_bytes,
-                                    "speed": (newly_received as f64) / secs,
-                                    "file": meta.relative_path,
-                                }));
                             }
                         }
                     }
                     Message::Close(_) => {
-                        if !completed_ok {
-                            let _ = app.emit("freesend://recv-event", serde_json::json!({
-                                "kind": "cancelled",
-                                "message": "Transfer connection closed by sender"
-                            }));
+                        let _ = recv_stop_tx.send(true);
+                        if let Some(ref rp) = recv_pipe_opt {
+                            rp.abort();
                         }
+                        sink.emit("freesend://recv-event", serde_json::json!({
+                            "kind": "cancelled",
+                            "message": "Transfer connection closed by sender"
+                        }));
                         break;
                     }
                     _ => {}
@@ -1454,15 +1663,10 @@ pub async fn run_desktop_receive(
         }
     }
 
-    flush_partial_writers(&mut writers).await;
-    Ok(())
-}
-
-// Keep TCP helpers referenced for LAN direct transport extensions
-#[allow(dead_code)]
-async fn _tcp_helpers_keepalive(mut s: TcpStream) -> Result<(), String> {
-    write_tcp_frame(&mut s, &[]).await?;
-    let _ = read_tcp_frame(&mut s).await?;
+    let _ = recv_stop_tx.send(true);
+    for j in tcp_recv_joins {
+        j.abort();
+    }
     Ok(())
 }
 
@@ -1554,6 +1758,218 @@ mod tests {
         let missing = read_directory_listing(Some(root.join("missing_dir").to_string_lossy().to_string()));
         assert!(missing.is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn spawn_test_ws_relay() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peers: Arc<Mutex<HashMap<String, mpsc::Sender<Message>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let infos: Arc<Mutex<HashMap<String, serde_json::Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let handle = tokio::spawn(async move {
+            let mut next_id: u64 = 1;
+            while let Ok((sock, _)) = listener.accept().await {
+                let my_num = next_id;
+                next_id += 1;
+                let pid = format!("{my_num:016x}");
+                let mut pid_bytes = [0u8; 8];
+                pid_bytes.copy_from_slice(&hex::decode(&pid).unwrap());
+                let peers_c = peers.clone();
+                let infos_c = infos.clone();
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(sock).await else { return; };
+                    let (mut wr, mut rd) = ws.split();
+                    let (tx, mut rx) = mpsc::channel::<Message>(64);
+                    let wtask = tokio::spawn(async move {
+                        while let Some(m) = rx.recv().await {
+                            if wr.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    while let Some(Ok(msg)) = rd.next().await {
+                        match msg {
+                            Message::Text(txt) => {
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+                                let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                if mtype == "join" {
+                                    let ci = val.get("clientInfo").cloned().unwrap_or(serde_json::json!({}));
+                                    let mut snap = Vec::new();
+                                    {
+                                        let pg = peers_c.lock().await;
+                                        let ig = infos_c.lock().await;
+                                        for (oid, otx) in pg.iter() {
+                                            let oci = ig.get(oid).cloned().unwrap_or(serde_json::json!({}));
+                                            snap.push(serde_json::json!({ "peerId": oid, "clientInfo": oci }));
+                                            let _ = otx.send(Message::Text(serde_json::json!({
+                                                "type": "peer-joined",
+                                                "peerId": pid,
+                                                "clientInfo": ci,
+                                            }).to_string().into())).await;
+                                        }
+                                    }
+                                    peers_c.lock().await.insert(pid.clone(), tx.clone());
+                                    infos_c.lock().await.insert(pid.clone(), ci);
+                                    let _ = tx.send(Message::Text(serde_json::json!({
+                                        "type": "joined",
+                                        "peerId": pid,
+                                        "peers": snap,
+                                    }).to_string().into())).await;
+                                } else {
+                                    let mut env = val.clone();
+                                    if let Some(obj) = env.as_object_mut() {
+                                        obj.insert("from".to_string(), serde_json::Value::String(pid.clone()));
+                                    }
+                                    let to = val.get("to").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                    let out_txt = env.to_string();
+                                    let pg = peers_c.lock().await;
+                                    for (oid, otx) in pg.iter() {
+                                        if oid != &pid && to.as_ref().map(|t| t == oid).unwrap_or(true) {
+                                            let _ = otx.send(Message::Text(out_txt.clone().into())).await;
+                                        }
+                                    }
+                                }
+                            }
+                            Message::Binary(bin) if bin.len() > 9 => {
+                                let mode = bin[0];
+                                let target = if mode == 0x01 { Some(hex::encode(&bin[1..9])) } else { None };
+                                let mut out = bin.clone();
+                                out[1..9].copy_from_slice(&pid_bytes);
+                                let pg = peers_c.lock().await;
+                                for (oid, otx) in pg.iter() {
+                                    if oid != &pid && target.as_ref().map(|t| t == oid).unwrap_or(true) {
+                                        let _ = otx.send(Message::Binary(out.clone())).await;
+                                    }
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    peers_c.lock().await.remove(&pid);
+                    infos_c.lock().await.remove(&pid);
+                    wtask.abort();
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn desktop_join_code_upgrades_to_4x_tcp_v2_end_to_end() {
+        let (ws_port, relay_task) = spawn_test_ws_relay().await;
+        let ws_url = format!("ws://127.0.0.1:{ws_port}/ws");
+
+        let unique = format!(
+            "freesend_jc_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let src_dir = root.join("src");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let empty_path = src_dir.join("empty.txt");
+        let bin_path = src_dir.join("movie.bin");
+        let mut data = vec![0u8; 8 * 1024 * 1024 + 42];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13).wrapping_add(5)) as u8;
+        }
+        std::fs::write(&empty_path, b"").unwrap();
+        std::fs::write(&bin_path, &data).unwrap();
+        std::fs::write(out_dir.join("movie.bin.freesend-part"), &data[..2 * 1024 * 1024]).unwrap();
+
+        let files = vec![
+            LocalFileEntry {
+                full_path: empty_path.to_string_lossy().to_string(),
+                name: "empty.txt".to_string(),
+                relative_path: "empty.txt".to_string(),
+                size: 0,
+            },
+            LocalFileEntry {
+                full_path: bin_path.to_string_lossy().to_string(),
+                name: "movie.bin".to_string(),
+                relative_path: "movie.bin".to_string(),
+                size: data.len() as u64,
+            },
+        ];
+
+        let send_mgr = Arc::new(DesktopSessionManager::default());
+        let recv_mgr = Arc::new(DesktopSessionManager::default());
+        let router = TcpV2Router::default();
+        let (_ticket_tx, ticket_rx) = watch::channel(None);
+
+        let send_mgr_c = send_mgr.clone();
+        let ws_send_url = ws_url.clone();
+        let send_task = tokio::spawn(run_desktop_send_with_sink(
+            EventSink::noop(),
+            send_mgr_c,
+            ws_send_url,
+            "JOIN-5544".to_string(),
+            "Sender".to_string(),
+            files,
+            None,
+            false,
+            None,
+            None,
+            router,
+            ticket_rx,
+        ));
+
+        let recv_mgr_c = recv_mgr.clone();
+        let out_clone = out_dir.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                if let Some(tx) = recv_mgr_c.pending_accept.lock().await.take() {
+                    let _ = tx.send(out_clone.to_string_lossy().to_string());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let (recv_sink, mut recv_events) = EventSink::channel();
+        run_desktop_receive_with_sink(
+            recv_sink,
+            recv_mgr.clone(),
+            ws_url,
+            vec![],
+            "JOIN-5544".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "Receiver".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let mut saw_tcp_v2 = false;
+        let mut saw_complete = false;
+        while let Ok((_ev, val)) = recv_events.try_recv() {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("transport-update")
+                && val.get("transport").and_then(|v| v.as_str()) == Some("Direct 4x TCP P2P")
+            {
+                saw_tcp_v2 = true;
+            }
+            if val.get("kind").and_then(|v| v.as_str()) == Some("complete") {
+                saw_complete = val.get("avgSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0;
+            }
+        }
+        assert!(saw_tcp_v2);
+        assert!(saw_complete);
+
+        accept_task.await.unwrap();
+        assert_eq!(std::fs::read(out_dir.join("empty.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(out_dir.join("movie.bin")).unwrap(), data);
+
+        send_mgr.cancel_active().await;
+        send_task.await.unwrap().unwrap();
+        relay_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

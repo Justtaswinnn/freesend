@@ -1465,7 +1465,10 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
         peerState.ackedByFile.set(fileIndex, resumeOffset);
       }
 
+      const chunkSize = peerState.link.transportMode === 'relay' ? 512 * 1024 : CHUNK_SIZE;
+      const maxWindow = peerState.link.transportMode === 'relay' ? 16 * 1024 * 1024 : WINDOW_BYTES;
       let offset = resumeOffset;
+      const pendingSends = [];
       while (offset < file.size) {
         if (peerState.cancelled || room.closed || peerState.link.closed) return;
         while (peerState.paused && !peerState.cancelled && !room.closed) {
@@ -1474,7 +1477,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
 
         while (!peerState.cancelled && !room.closed) {
           const acked = peerState.ackedByFile.get(fileIndex) ?? 0;
-          if (offset - acked < WINDOW_BYTES) break;
+          if (offset - acked < maxWindow) break;
           await new Promise((resolve) => {
             const t = setTimeout(resolve, 50);
             peerState.ackResolvers.push(() => {
@@ -1484,10 +1487,14 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
           });
         }
 
-        const end = Math.min(offset + CHUNK_SIZE, file.size);
+        const end = Math.min(offset + chunkSize, file.size);
         const chunkBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
         hasher.update(chunkBytes);
-        await peerState.link.sendEncrypted(FRAME_TYPE.CHUNK, chunkBytes, fileIndex, offset);
+        const p = peerState.link.sendEncrypted(FRAME_TYPE.CHUNK, chunkBytes, fileIndex, offset);
+        pendingSends.push(p);
+        if (pendingSends.length >= 4) {
+          await pendingSends.shift();
+        }
 
         offset = end;
         peerState.sentBytes += chunkBytes.byteLength;
@@ -1497,6 +1504,9 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
           lastRender = now;
           renderSendPeers(room);
         }
+      }
+      if (pendingSends.length > 0) {
+        await Promise.all(pendingSends);
       }
 
       const sha256 = hasher.digestHex();
@@ -2334,7 +2344,8 @@ async function initDesktopBridge() {
           if (p) {
             p.sentBytes = payload.totalBytes;
             p.transferring = false;
-            p.statusText = 'Completed & SHA-256 Verified ✓';
+            const speedNote = payload.avgSpeed ? ` • ${formatBytes(payload.avgSpeed)}/s avg` : '';
+            p.statusText = `Completed & SHA-256 Verified ✓${speedNote}`;
             renderSendPeers(activeSendRoom);
           }
           toast(`Delivered to ${payload.peerName}!`);
@@ -2394,9 +2405,13 @@ async function initDesktopBridge() {
         } else if (payload.kind === 'complete') {
           setTransferPulse(false);
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
+          const speedNote = payload.avgSpeed ? ` (${formatBytes(payload.avgSpeed)}/s avg)` : '';
           els.recvProgressLabel.textContent = `Saved to ${payload.outDir}!`;
           els.recvProgressPct.textContent = '100%';
           els.recvProgressFill.style.width = '100%';
+          if (speedNote) {
+            els.recvProgressSpeed.textContent = `${formatBytes(payload.avgSpeed)}/s avg • Verified ✓`;
+          }
           els.joinBtn.disabled = false;
           els.disconnectRecvBtn.classList.add('hidden');
           addHistoryEntry({

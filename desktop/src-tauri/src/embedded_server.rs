@@ -65,7 +65,10 @@ pub struct EmbeddedServerInfo {
     pub port: u16,
 }
 
-pub fn start_embedded_server(app: AppHandle) -> Result<EmbeddedServerInfo, String> {
+pub fn start_embedded_server(
+    app: AppHandle,
+    tcp_router: crate::fast_pipeline::TcpV2Router,
+) -> Result<EmbeddedServerInfo, String> {
     let std_listener = bind_with_fallback()?;
     std_listener
         .set_nonblocking(true)
@@ -143,8 +146,9 @@ pub fn start_embedded_server(app: AppHandle) -> Result<EmbeddedServerInfo, Strin
             };
             let app_clone = app.clone();
             let hub_clone = hub.clone();
+            let router_clone = tcp_router.clone();
             tokio::spawn(async move {
-                handle_connection(app_clone, hub_clone, stream, addr).await;
+                handle_connection(app_clone, hub_clone, router_clone, stream, addr).await;
             });
         }
     });
@@ -165,9 +169,11 @@ fn bind_with_fallback() -> Result<StdTcpListener, String> {
 async fn handle_connection(
     app: AppHandle,
     hub: Arc<Mutex<RelayHub>>,
+    tcp_router: crate::fast_pipeline::TcpV2Router,
     stream: TcpStream,
     addr: SocketAddr,
 ) {
+    crate::fast_pipeline::tune_tcp_stream(&stream);
     let mut peek_buf = [0u8; 4096];
     let mut peek_len;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -176,7 +182,10 @@ async fn handle_connection(
             Ok(0) => return,
             Ok(n) => {
                 peek_len = n;
-                if peek_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n == peek_buf.len() {
+                if peek_buf[..n].starts_with(b"FSEND2")
+                    || peek_buf[..n].windows(4).any(|w| w == b"\r\n\r\n")
+                    || n == peek_buf.len()
+                {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -186,6 +195,11 @@ async fn handle_connection(
             }
             Err(_) => return,
         }
+    }
+
+    if peek_buf[..peek_len].starts_with(b"FSEND2") {
+        crate::fast_pipeline::handle_embedded_fsend2_stream(stream, &tcp_router).await;
+        return;
     }
 
     let header_preview = String::from_utf8_lossy(&peek_buf[..peek_len]);
@@ -359,7 +373,7 @@ async fn handle_websocket(hub: Arc<Mutex<RelayHub>>, stream: TcpStream, addr: So
     let peer_id = hex::encode(peer_id_bytes);
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
-    let (tx, mut rx) = mpsc::channel::<Message>(64);
+    let (tx, mut rx) = mpsc::channel::<Message>(256);
 
     let peer = Arc::new(Mutex::new(ConnectedPeer {
         peer_id: peer_id.clone(),
@@ -706,8 +720,12 @@ async fn forward_binary_relay(
         }
     };
 
-    for t in targets {
-        let tx = t.lock().await.tx.clone();
-        let _ = tx.send(Message::Binary(out_packet.clone().into())).await;
+    if let Some((last, rest)) = targets.split_last() {
+        for t in rest {
+            let tx = t.lock().await.tx.clone();
+            let _ = tx.send(Message::Binary(out_packet.clone())).await;
+        }
+        let tx = last.lock().await.tx.clone();
+        let _ = tx.send(Message::Binary(out_packet)).await;
     }
 }

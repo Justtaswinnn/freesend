@@ -44,8 +44,7 @@ const MIME_TYPES = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
-function encodeWsFrame(opcode, payloadBuffer) {
-  const len = payloadBuffer.length;
+function buildWsHeader(opcode, len) {
   let header;
   if (len < 126) {
     header = Buffer.allocUnsafe(2);
@@ -62,7 +61,7 @@ function encodeWsFrame(opcode, payloadBuffer) {
     header[1] = 127;
     header.writeBigUInt64BE(BigInt(len), 2);
   }
-  return Buffer.concat([header, payloadBuffer]);
+  return header;
 }
 
 function resolveStaticFile(urlPath) {
@@ -211,8 +210,13 @@ export function createFreeSendServer({
 
   function sendWsFrame(client, opcode, buffer) {
     if (!client || client.closed || client.socket.destroyed) return true;
-    const frame = encodeWsFrame(opcode, buffer);
-    return client.socket.write(frame);
+    const header = buildWsHeader(opcode, buffer.length);
+    if (buffer.length === 0) return client.socket.write(header);
+    client.socket.cork();
+    client.socket.write(header);
+    const ok = client.socket.write(buffer);
+    client.socket.uncork();
+    return ok;
   }
 
   function sendJson(client, obj) {
@@ -263,13 +267,12 @@ export function createFreeSendServer({
     const mode = packet[0];
     const targetPeerId = mode === 0x01 ? packet.subarray(1, 9).toString('hex') : null;
 
-    // Stamp sender's 8-byte peerId into bytes 1..8 so receiver knows which peer sent this frame
-    const outPacket = Buffer.from(packet);
-    client.peerIdBytes.copy(outPacket, 1);
+    // Stamp sender's 8-byte peerId into bytes 1..8 in-place (packet is exclusively owned)
+    client.peerIdBytes.copy(packet, 1);
 
     const deliver = (peer) => {
-      totalRelayedBytes += outPacket.length;
-      const ok = sendWsFrame(peer, 0x02, outPacket);
+      totalRelayedBytes += packet.length;
+      const ok = sendWsFrame(peer, 0x02, packet);
       if (!ok && !client.socket.destroyed) {
         client.pausedForDrain = true;
         client.socket.pause();
@@ -429,7 +432,7 @@ export function createFreeSendServer({
     client.waitingSenders.clear();
     if (!client.socket.destroyed) {
       try {
-        client.socket.end(encodeWsFrame(0x08, Buffer.alloc(0)));
+        client.socket.end(buildWsHeader(0x08, 0));
       } catch {
         client.socket.destroy();
       }
@@ -487,7 +490,9 @@ export function createFreeSendServer({
       closed: false,
       pausedForDrain: false,
       waitingSenders: new Set(),
-      buffer: Buffer.alloc(0),
+      rxChunks: [],
+      rxOffset: 0,
+      rxBytes: 0,
       fragOpcode: null,
       fragChunks: [],
       fragLength: 0,
@@ -507,12 +512,38 @@ export function createFreeSendServer({
       client.waitingSenders.clear();
     });
 
-    socket.on('data', (chunk) => {
-      client.buffer = client.buffer.length === 0 ? chunk : Buffer.concat([client.buffer, chunk]);
+    const headerScratch = Buffer.allocUnsafe(10);
 
-      while (client.buffer.length >= 2) {
-        const b0 = client.buffer[0];
-        const b1 = client.buffer[1];
+    function peekHeaderBytes(needed) {
+      let copied = 0;
+      let chunkIdx = 0;
+      let chunkOff = client.rxOffset;
+      while (copied < needed && chunkIdx < client.rxChunks.length) {
+        const c = client.rxChunks[chunkIdx];
+        const take = Math.min(needed - copied, c.length - chunkOff);
+        c.copy(headerScratch, copied, chunkOff, chunkOff + take);
+        copied += take;
+        chunkIdx++;
+        chunkOff = 0;
+      }
+      return headerScratch;
+    }
+
+    socket.on('data', (chunk) => {
+      if (chunk.length > 0) {
+        client.rxChunks.push(chunk);
+        client.rxBytes += chunk.length;
+      }
+
+      while (client.rxBytes >= 2) {
+        const first = client.rxChunks[0];
+        const hdr =
+          first.length - client.rxOffset >= 10 || first.length - client.rxOffset >= client.rxBytes
+            ? first.subarray(client.rxOffset)
+            : peekHeaderBytes(Math.min(10, client.rxBytes));
+
+        const b0 = hdr[0];
+        const b1 = hdr[1];
         const fin = (b0 & 0x80) !== 0;
         const opcode = b0 & 0x0f;
         const masked = (b1 & 0x80) !== 0;
@@ -520,12 +551,12 @@ export function createFreeSendServer({
         let offset = 2;
 
         if (payloadLen === 126) {
-          if (client.buffer.length < 4) return;
-          payloadLen = client.buffer.readUInt16BE(2);
+          if (client.rxBytes < 4) return;
+          payloadLen = hdr.readUInt16BE(2);
           offset = 4;
         } else if (payloadLen === 127) {
-          if (client.buffer.length < 10) return;
-          const bigLen = client.buffer.readBigUInt64BE(2);
+          if (client.rxBytes < 10) return;
+          const bigLen = hdr.readBigUInt64BE(2);
           if (bigLen > BigInt(MAX_WS_PAYLOAD)) {
             closeClient(client);
             return;
@@ -540,20 +571,49 @@ export function createFreeSendServer({
         }
 
         const maskSize = masked ? 4 : 0;
-        if (client.buffer.length < offset + maskSize + payloadLen) return;
+        const frameTotal = offset + maskSize + payloadLen;
+        if (client.rxBytes < frameTotal) return;
+
+        let frameBuf;
+        let frameStart;
+        if (first.length - client.rxOffset >= frameTotal) {
+          frameBuf = first;
+          frameStart = client.rxOffset;
+          client.rxOffset += frameTotal;
+          client.rxBytes -= frameTotal;
+          if (client.rxOffset === first.length) {
+            client.rxChunks.shift();
+            client.rxOffset = 0;
+          }
+        } else {
+          if (client.rxOffset > 0) {
+            client.rxChunks[0] = client.rxChunks[0].subarray(client.rxOffset);
+            client.rxOffset = 0;
+          }
+          const flat = Buffer.concat(client.rxChunks, client.rxBytes);
+          frameBuf = flat;
+          frameStart = 0;
+          const rem = flat.subarray(frameTotal);
+          client.rxChunks = rem.length > 0 ? [rem] : [];
+          client.rxBytes = rem.length;
+        }
 
         const payload = Buffer.allocUnsafe(payloadLen);
         if (masked) {
-          const mask = client.buffer.subarray(offset, offset + 4);
-          const raw = client.buffer.subarray(offset + 4, offset + 4 + payloadLen);
-          for (let i = 0; i < payloadLen; i++) {
-            payload[i] = raw[i] ^ mask[i & 3];
+          const maskOff = frameStart + offset;
+          const mask32 = frameBuf.readInt32LE(maskOff);
+          const rawStart = maskOff + 4;
+          let i = 0;
+          const fastEnd = payloadLen & ~3;
+          for (; i < fastEnd; i += 4) {
+            payload.writeInt32LE(frameBuf.readInt32LE(rawStart + i) ^ mask32, i);
+          }
+          for (; i < payloadLen; i++) {
+            payload[i] = frameBuf[rawStart + i] ^ frameBuf[maskOff + (i & 3)];
           }
         } else {
-          client.buffer.copy(payload, 0, offset, offset + payloadLen);
+          frameBuf.copy(payload, 0, frameStart + offset, frameStart + offset + payloadLen);
         }
-
-        client.buffer = client.buffer.subarray(offset + maskSize + payloadLen);
 
         if (opcode === 0x08) {
           closeClient(client);

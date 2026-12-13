@@ -3,14 +3,19 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 pub const PROTOCOL_VERSION: u8 = 1;
+#[allow(dead_code)]
 pub const CHUNK_SIZE: usize = 128 * 1024;
+#[allow(dead_code)]
 pub const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+#[allow(dead_code)]
 pub const ACK_INTERVAL_CHUNKS: usize = 8;
 
-pub const NATIVE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB native chunk size
-pub const NATIVE_WINDOW_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB pipeline window
-pub const NATIVE_ACK_INTERVAL_CHUNKS: usize = 4; // ACK every 4 MiB
-pub const DISK_IO_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential disk buffer
+pub const NATIVE_CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB chunk size for high-throughput native TCP/QUIC
+pub const WS_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunk size for WebSocket relay
+#[allow(dead_code)]
+pub const NATIVE_WINDOW_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB pipeline window
+pub const NATIVE_ACK_INTERVAL_CHUNKS: usize = 8;
+pub const DISK_IO_BUFFER_BYTES: usize = 8 * 1024 * 1024; // 8 MiB sequential disk buffer
 
 pub const FRAME_CONTROL: u8 = 0x01;
 pub const FRAME_CHUNK: u8 = 0x02;
@@ -18,8 +23,10 @@ pub const FRAME_ACK: u8 = 0x03;
 
 pub const ROLE_INITIATOR: u32 = 1;
 pub const ROLE_RESPONDER: u32 = 2;
+pub const ROLE_DATA_STREAM_BASE: u32 = 100;
 
 pub const HEADER_SIZE: usize = 26;
+pub const AEAD_TAG_SIZE: usize = 16;
 pub const RELAY_HEADER_SIZE: usize = 9;
 
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -113,7 +120,9 @@ pub struct ParsedHeader<'a> {
     pub seq: u64,
     pub meta_a: u32,
     pub meta_b: u64,
+    #[allow(dead_code)]
     pub header: &'a [u8],
+    #[allow(dead_code)]
     pub ciphertext: &'a [u8],
 }
 

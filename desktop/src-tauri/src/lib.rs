@@ -1,5 +1,6 @@
 mod crypto;
 mod embedded_server;
+mod fast_pipeline;
 mod p2p_iroh;
 mod protocol;
 mod transfer;
@@ -23,6 +24,7 @@ struct EmbeddedServerState {
     port: Mutex<Option<u16>>,
     wan_info: Mutex<Option<upnp::WanPortInfo>>,
     upnp_lease: tokio::sync::Mutex<Option<upnp::UpnpLease>>,
+    tcp_router: fast_pipeline::TcpV2Router,
 }
 
 fn detect_lan_ipv4() -> Option<String> {
@@ -140,6 +142,7 @@ async fn list_directory_entries(dir_path: Option<String>) -> Result<DirectoryLis
 async fn start_desktop_send(
     app: AppHandle,
     manager: State<'_, Arc<DesktopSessionManager>>,
+    server_state: State<'_, EmbeddedServerState>,
     server_url: String,
     code_length: usize,
     device_name: String,
@@ -153,6 +156,11 @@ async fn start_desktop_send(
     }
     manager.cancel_active().await;
 
+    let embedded_port = *server_state.port.lock().unwrap_or_else(|e| e.into_inner());
+    let wan_info = server_state.wan_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let tcp_router = server_state.tcp_router.clone();
+    let (ticket_tx, ticket_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+
     let join_code = generate_join_code(code_length.max(8));
     let ws_code = join_code.clone();
     let iroh_code = join_code.clone();
@@ -163,6 +171,8 @@ async fn start_desktop_send(
     let iroh_device = device_name.clone();
     let iroh_files = files.clone();
     let iroh_text = text.clone();
+    let ws_router = tcp_router.clone();
+    let ws_wan = wan_info.clone();
 
     tokio::spawn(async move {
         let _ = run_desktop_send(
@@ -174,6 +184,10 @@ async fn start_desktop_send(
             files,
             text,
             multi_recipient,
+            embedded_port,
+            ws_wan,
+            ws_router,
+            ticket_rx,
         )
         .await;
     });
@@ -187,6 +201,10 @@ async fn start_desktop_send(
             iroh_files,
             iroh_text,
             multi_recipient,
+            embedded_port,
+            wan_info,
+            tcp_router,
+            Some(ticket_tx),
         )
         .await
         {
@@ -286,7 +304,11 @@ pub fn run() {
         .manage(EmbeddedServerState::default())
         .setup(|app| {
             let handle = app.handle().clone();
-            if let Ok(info) = embedded_server::start_embedded_server(handle.clone()) {
+            let tcp_router = {
+                let state = handle.state::<EmbeddedServerState>();
+                state.tcp_router.clone()
+            };
+            if let Ok(info) = embedded_server::start_embedded_server(handle.clone(), tcp_router) {
                 let state = handle.state::<EmbeddedServerState>();
                 *state.port.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.port);
                 let wan_handle = handle.clone();

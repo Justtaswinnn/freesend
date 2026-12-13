@@ -32,6 +32,7 @@ export async function deriveSessionKey({
   localPublicKeyBase64,
   remotePublicKeyBase64,
   joinCode,
+  extractable = false,
 }) {
   const normalizedCode = normalizeJoinCode(joinCode);
   if (!normalizedCode) throw new Error('Join code required for key derivation');
@@ -66,9 +67,11 @@ export async function deriveSessionKey({
     },
     hkdfKey,
     { name: 'AES-GCM', length: 256 },
-    false,
+    Boolean(extractable),
     ['encrypt', 'decrypt']
   );
+
+  const rawKey = extractable ? new Uint8Array(await subtle.exportKey('raw', aesKey)) : null;
 
   const sasBits = await subtle.deriveBits(
     {
@@ -84,7 +87,7 @@ export async function deriveSessionKey({
   const sasHex = bytesToHex(new Uint8Array(sasBits)).toUpperCase();
   const safetyCode = `${sasHex.slice(0, 4)}-${sasHex.slice(4, 8)}`;
 
-  return { aesKey, safetyCode };
+  return { aesKey, rawKey, safetyCode };
 }
 
 export function buildIv(senderRole, seq) {
