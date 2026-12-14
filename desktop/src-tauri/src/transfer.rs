@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,9 @@ use crate::crypto::{
 use crate::fast_pipeline::{
     accept_authenticated_tcp_v2_streams, build_tcp_candidates, connect_tcp_v2_streams,
     handle_embedded_fsend2_stream, run_pipelined_send, scan_resume_offsets,
-    send_over_framed_streams, spawn_framed_receivers, EventSink, FileDoneDigest,
-    ReceivePipelineHandle, RecvChunkWork, TcpV2RouteGuard, TcpV2Router, TCP_V2_STREAMS,
+    send_over_framed_streams, spawn_framed_receivers, wait_if_paused_async, EventSink,
+    FileDoneDigest, ReceivePipelineHandle, RecvChunkWork, TcpV2RouteGuard, TcpV2Router,
+    TCP_V2_STREAMS,
 };
 use crate::protocol::{
     derive_room_id, format_join_code, unwrap_relay_frame, wrap_relay_frame, AEAD_TAG_SIZE,
@@ -366,11 +367,25 @@ fn validate_ws_url(url_str: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Default)]
 pub struct DesktopSessionManager {
     pub active_cancels: Mutex<Vec<oneshot::Sender<()>>>,
     pub pending_accept: Mutex<Option<oneshot::Sender<String>>>,
+    pause_tx: watch::Sender<bool>,
+    peer_pause_flags: Mutex<HashMap<String, (Arc<AtomicBool>, mpsc::UnboundedSender<bool>)>>,
     active_tasks: AtomicUsize,
+}
+
+impl Default for DesktopSessionManager {
+    fn default() -> Self {
+        let (pause_tx, _) = watch::channel(false);
+        Self {
+            active_cancels: Mutex::new(Vec::new()),
+            pending_accept: Mutex::new(None),
+            pause_tx,
+            peer_pause_flags: Mutex::new(HashMap::new()),
+            active_tasks: AtomicUsize::new(0),
+        }
+    }
 }
 
 pub struct ActiveSessionGuard {
@@ -385,10 +400,56 @@ impl Drop for ActiveSessionGuard {
 
 impl DesktopSessionManager {
     pub async fn register_task(self: &Arc<Self>) -> (oneshot::Receiver<()>, ActiveSessionGuard) {
-        self.active_tasks.fetch_add(1, Ordering::SeqCst);
+        if self.active_tasks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = self.pause_tx.send(false);
+        }
         let (tx, rx) = oneshot::channel::<()>();
         self.active_cancels.lock().await.push(tx);
         (rx, ActiveSessionGuard { manager: self.clone() })
+    }
+
+    pub fn subscribe_pause(&self) -> watch::Receiver<bool> {
+        self.pause_tx.subscribe()
+    }
+
+    pub async fn register_peer_pause(
+        &self,
+        peer_id: &str,
+    ) -> (Arc<AtomicBool>, mpsc::UnboundedReceiver<bool>) {
+        let flag = Arc::new(AtomicBool::new(*self.pause_tx.borrow()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.peer_pause_flags
+            .lock()
+            .await
+            .insert(peer_id.to_string(), (flag.clone(), tx));
+        (flag, rx)
+    }
+
+    pub async fn remove_peer_pause(&self, peer_id: &str) {
+        self.peer_pause_flags.lock().await.remove(peer_id);
+    }
+
+    pub async fn set_paused(&self, paused: bool, peer_id: Option<&str>) {
+        if let Some(pid) = peer_id {
+            let map = self.peer_pause_flags.lock().await;
+            if let Some((flag, cmd_tx)) = map.get(pid) {
+                flag.store(paused, Ordering::Release);
+                let _ = cmd_tx.send(paused);
+            }
+            return;
+        }
+        let _ = self.pause_tx.send(paused);
+        let map = self.peer_pause_flags.lock().await;
+        for (flag, cmd_tx) in map.values() {
+            flag.store(paused, Ordering::Release);
+            let _ = cmd_tx.send(paused);
+        }
+    }
+
+    pub async fn decline_pending(&self) {
+        if let Some(tx) = self.pending_accept.lock().await.take() {
+            drop(tx);
+        }
     }
 
     pub async fn has_active_session(&self) -> bool {
@@ -396,6 +457,14 @@ impl DesktopSessionManager {
     }
 
     pub async fn cancel_active(&self) {
+        let _ = self.pause_tx.send(false);
+        {
+            let mut map = self.peer_pause_flags.lock().await;
+            for (_, (flag, cmd_tx)) in map.drain() {
+                flag.store(false, Ordering::Release);
+                let _ = cmd_tx.send(false);
+            }
+        }
         let senders = {
             let mut guard = self.active_cancels.lock().await;
             std::mem::take(&mut *guard)
@@ -423,6 +492,9 @@ struct SendPeerState {
     tcp_cancel_tx: Option<watch::Sender<bool>>,
     tcp_auth_task: Option<tokio::task::JoinHandle<Result<Vec<(u32, tokio::net::TcpStream)>, String>>>,
     avg_speed: Arc<std::sync::Mutex<f64>>,
+    pause_flag: Arc<AtomicBool>,
+    paused_ms: Arc<AtomicU64>,
+    pause_started: Option<Instant>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,6 +614,7 @@ pub(crate) async fn run_desktop_send_with_sink(
     let mut peers: HashMap<String, SendPeerState> = HashMap::new();
     let files_arc = Arc::new(files);
     let abort_flag = Arc::new(AtomicBool::new(false));
+    let (local_pause_tx, mut local_pause_rx) = mpsc::unbounded_channel::<(String, bool)>();
 
     loop {
         tokio::select! {
@@ -549,6 +622,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                 abort_flag.store(true, Ordering::Release);
                 let _ = stop_tx.send(true);
                 for peer in peers.values_mut() {
+                    peer.pause_flag.store(false, Ordering::Release);
+                    manager.remove_peer_pause(&peer.id).await;
                     if let Some(ref tx) = peer.tcp_cancel_tx {
                         let _ = tx.send(true);
                     }
@@ -575,6 +650,41 @@ pub(crate) async fn run_desktop_send_with_sink(
                 }
                 break;
             }
+            Some((pid, paused)) = local_pause_rx.recv() => {
+                if let Some(peer) = peers.get_mut(&pid) {
+                    peer.pause_flag.store(paused, Ordering::Release);
+                    if peer.transferring {
+                        if paused {
+                            if peer.pause_started.is_none() {
+                                peer.pause_started = Some(Instant::now());
+                            }
+                        } else if let Some(ps) = peer.pause_started.take() {
+                            peer.paused_ms.fetch_add(ps.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(cipher) = &peer.cipher {
+                        let seq = {
+                            let mut sg = peer.send_seq.lock().await;
+                            let v = *sg;
+                            *sg += 1;
+                            v
+                        };
+                        let ctrl_msg = if paused {
+                            br#"{"kind":"pause"}"#.as_slice()
+                        } else {
+                            br#"{"kind":"resume"}"#.as_slice()
+                        };
+                        if let Ok(enc) = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, ctrl_msg) {
+                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc)));
+                        }
+                    }
+                    sink.emit("freesend://send-event", serde_json::json!({
+                        "kind": "peer-paused",
+                        "peerId": peer.id,
+                        "paused": paused,
+                    }));
+                }
+            }
             maybe_msg = ws_read.next() => {
                 let Some(Ok(msg)) = maybe_msg else { break; };
                 match msg {
@@ -596,6 +706,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                                                 &device_name,
                                                 &tcp_v2_endpoints,
                                                 iroh_ticket.as_deref(),
+                                                &manager,
+                                                &local_pause_tx,
                                             )
                                             .await;
                                         }
@@ -616,6 +728,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                                         &device_name,
                                         &tcp_v2_endpoints,
                                         iroh_ticket.as_deref(),
+                                        &manager,
+                                        &local_pause_tx,
                                     )
                                     .await;
                                 }
@@ -634,6 +748,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                                 &device_name,
                                 &tcp_v2_endpoints,
                                 iroh_ticket.as_deref(),
+                                &manager,
+                                &local_pause_tx,
                             )
                             .await;
                             let Some(remote_pub) = val.get("publicKeyBase64").and_then(|v| v.as_str()) else { continue; };
@@ -703,7 +819,9 @@ pub(crate) async fn run_desktop_send_with_sink(
                             }
                         } else if msg_type == "peer-left" {
                             if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
+                                manager.remove_peer_pause(pid).await;
                                 if let Some(mut peer) = peers.remove(pid) {
+                                    peer.pause_flag.store(false, Ordering::Release);
                                     if let Some(ref tx) = peer.tcp_cancel_tx {
                                         let _ = tx.send(true);
                                     }
@@ -729,8 +847,31 @@ pub(crate) async fn run_desktop_send_with_sink(
                         } else if dec.frame_type == FRAME_CONTROL {
                             let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
                             let kind = ctrl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "accept" && !peer.transferring {
+                            if kind == "pause" || kind == "resume" {
+                                let paused = kind == "pause";
+                                peer.pause_flag.store(paused, Ordering::Release);
+                                if peer.transferring {
+                                    if paused {
+                                        if peer.pause_started.is_none() {
+                                            peer.pause_started = Some(Instant::now());
+                                        }
+                                    } else if let Some(ps) = peer.pause_started.take() {
+                                        peer.paused_ms.fetch_add(ps.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                    }
+                                }
+                                sink.emit("freesend://send-event", serde_json::json!({
+                                    "kind": "peer-paused",
+                                    "peerId": peer.id,
+                                    "paused": paused,
+                                }));
+                            } else if kind == "accept" && !peer.transferring {
                                 peer.transferring = true;
+                                peer.paused_ms.store(0, Ordering::Release);
+                                peer.pause_started = if peer.pause_flag.load(Ordering::Acquire) {
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
                                 let offsets: HashMap<u32, u64> = ctrl
                                     .get("offsets")
                                     .and_then(|v| v.as_object())
@@ -754,6 +895,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                                 let task_seq = peer.send_seq.clone();
                                 let task_stop = stop_rx.clone();
                                 let task_abort = abort_flag.clone();
+                                let task_pause = peer.pause_flag.clone();
+                                let task_paused_ms = peer.paused_ms.clone();
                                 let task_avg_speed = peer.avg_speed.clone();
                                 let tcp_task_opt = peer.tcp_auth_task.take();
                                 let tcp_cancel_opt = peer.tcp_cancel_tx.take();
@@ -841,6 +984,7 @@ pub(crate) async fn run_desktop_send_with_sink(
                                                         &task_files,
                                                         offsets,
                                                         task_abort.clone(),
+                                                        task_pause.clone(),
                                                         task_stop.clone(),
                                                         done_tx,
                                                         prog_cb,
@@ -870,6 +1014,7 @@ pub(crate) async fn run_desktop_send_with_sink(
                                             &task_files,
                                             offsets,
                                             task_abort.clone(),
+                                            task_pause.clone(),
                                             task_stop.clone(),
                                             done_tx,
                                             prog_cb,
@@ -878,7 +1023,12 @@ pub(crate) async fn run_desktop_send_with_sink(
                                     };
 
                                     let _ = fwd_handle.await;
-                                    let elapsed = xfer_started.elapsed().as_secs_f64().max(0.01);
+                                    let paused_dur = Duration::from_millis(task_paused_ms.load(Ordering::Relaxed));
+                                    let elapsed = xfer_started
+                                        .elapsed()
+                                        .saturating_sub(paused_dur)
+                                        .as_secs_f64()
+                                        .max(0.01);
                                     *task_avg_speed.lock().unwrap() = (expected_newly_sent as f64) / elapsed;
 
                                     if send_res.is_ok() && !*task_stop.borrow() && !task_abort.load(Ordering::Acquire) {
@@ -905,7 +1055,9 @@ pub(crate) async fn run_desktop_send_with_sink(
                                     }
                                 });
                             } else if kind == "cancel" || kind == "decline" {
+                                manager.remove_peer_pause(&peer_id).await;
                                 if let Some(mut removed) = peers.remove(&peer_id) {
+                                    removed.pause_flag.store(false, Ordering::Release);
                                     if let Some(ref tx) = removed.tcp_cancel_tx {
                                         let _ = tx.send(true);
                                     }
@@ -938,6 +1090,16 @@ pub(crate) async fn run_desktop_send_with_sink(
 
     abort_flag.store(true, Ordering::Release);
     let _ = stop_tx.send(true);
+    for (pid, mut peer) in peers.drain() {
+        peer.pause_flag.store(false, Ordering::Release);
+        manager.remove_peer_pause(&pid).await;
+        if let Some(ref tx) = peer.tcp_cancel_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(h) = peer.tcp_auth_task.take() {
+            h.abort();
+        }
+    }
     let _ = tokio::time::sleep(Duration::from_millis(60)).await;
     drop(ws_tx);
     writer_task.abort();
@@ -952,11 +1114,23 @@ async fn init_send_peer(
     device_name: &str,
     tcp_v2_endpoints: &[String],
     iroh_ticket: Option<&str>,
+    manager: &Arc<DesktopSessionManager>,
+    local_pause_tx: &mpsc::UnboundedSender<(String, bool)>,
 ) {
     if peers.contains_key(peer_id) {
         return;
     }
     let Ok(ident) = create_ephemeral_keypair() else { return; };
+    let (pause_flag, mut pause_cmd_rx) = manager.register_peer_pause(peer_id).await;
+    let fwd_tx = local_pause_tx.clone();
+    let pid_owned = peer_id.to_string();
+    tokio::spawn(async move {
+        while let Some(paused) = pause_cmd_rx.recv().await {
+            if fwd_tx.send((pid_owned.clone(), paused)).is_err() {
+                break;
+            }
+        }
+    });
     let mut caps = serde_json::json!({
         "deviceName": device_name,
         "role": "sender",
@@ -990,6 +1164,9 @@ async fn init_send_peer(
             tcp_cancel_tx: None,
             tcp_auth_task: None,
             avg_speed: Arc::new(std::sync::Mutex::new(0.0)),
+            pause_flag,
+            paused_ms: Arc::new(AtomicU64::new(0)),
+            pause_started: None,
         },
     );
 }
@@ -1002,6 +1179,7 @@ async fn stream_files_ws_pipelined(
     files: &[LocalFileEntry],
     offsets: HashMap<u32, u64>,
     abort_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
     file_done_tx: mpsc::UnboundedSender<FileDoneDigest>,
     progress_cb: impl Fn(u64, u64, f64, &str) + Send + Sync + 'static,
@@ -1017,6 +1195,7 @@ async fn stream_files_ws_pipelined(
     let ws_tx_c = ws_tx.clone();
     let cipher_c = cipher;
     let abort_c = abort_flag.clone();
+    let pause_c = pause_flag.clone();
 
     run_pipelined_send(
         files,
@@ -1026,6 +1205,7 @@ async fn stream_files_ws_pipelined(
         prefix_bytes,
         12,
         abort_flag,
+        pause_flag,
         stop_rx,
         file_done_tx,
         progress_cb,
@@ -1033,6 +1213,7 @@ async fn stream_files_ws_pipelined(
             let tx = ws_tx_c.clone();
             let c = cipher_c.clone();
             let ab = abort_c.clone();
+            let pf = pause_c.clone();
             async move {
                 let mut seq: u64 = 1;
                 loop {
@@ -1043,6 +1224,7 @@ async fn stream_files_ws_pipelined(
                     let Some(mut item) = work else {
                         break;
                     };
+                    wait_if_paused_async(&pf, &ab).await;
                     if ab.load(Ordering::Acquire) {
                         pool.give(item.buf);
                         break;
@@ -1235,6 +1417,10 @@ pub(crate) async fn run_desktop_receive_with_sink(
     let mut tcp_recv_joins: Vec<tokio::task::JoinHandle<Result<(), String>>> = Vec::new();
     let (recv_stop_tx, recv_stop_rx) = watch::channel(false);
     let recv_abort_flag = Arc::new(AtomicBool::new(false));
+    let mut pause_rx = manager.subscribe_pause();
+    let recv_pause_flag = Arc::new(AtomicBool::new(*pause_rx.borrow_and_update()));
+    let mut pause_started: Option<Instant> = None;
+    let mut paused_duration = Duration::ZERO;
     let mut file_received_ws: HashMap<u32, u64> = HashMap::new();
     let mut chunks_since_ack: HashMap<u32, usize> = HashMap::new();
     let mut transfer_started = Instant::now();
@@ -1260,6 +1446,32 @@ pub(crate) async fn run_desktop_receive_with_sink(
                     "message": "Transfer cancelled"
                 }));
                 break;
+            }
+            Ok(()) = pause_rx.changed() => {
+                let paused = *pause_rx.borrow_and_update();
+                recv_pause_flag.store(paused, Ordering::Release);
+                if paused {
+                    if pause_started.is_none() {
+                        pause_started = Some(Instant::now());
+                    }
+                } else if let Some(ps) = pause_started.take() {
+                    paused_duration += ps.elapsed();
+                }
+                if let Some(ref c) = cipher {
+                    let ctrl_msg = if paused {
+                        br#"{"kind":"pause"}"#.as_slice()
+                    } else {
+                        br#"{"kind":"resume"}"#.as_slice()
+                    };
+                    if let Ok(enc) = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ctrl_msg) {
+                        send_seq += 1;
+                        let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
+                    }
+                }
+                sink.emit("freesend://recv-event", serde_json::json!({
+                    "kind": "paused",
+                    "paused": paused,
+                }));
             }
             maybe_msg = ws_read.next() => {
                 let Some(Ok(msg)) = maybe_msg else {
@@ -1468,6 +1680,12 @@ pub(crate) async fn run_desktop_receive_with_sink(
                                 }
 
                                 transfer_started = Instant::now();
+                                paused_duration = Duration::ZERO;
+                                pause_started = if recv_pause_flag.load(Ordering::Acquire) {
+                                    Some(transfer_started)
+                                } else {
+                                    None
+                                };
                                 let sink_prog = sink.clone();
                                 let prog_cb = move |received: u64, total: u64, speed: f64, rel_path: &str| {
                                     sink_prog.emit(
@@ -1494,6 +1712,7 @@ pub(crate) async fn run_desktop_receive_with_sink(
                                         TCP_V2_STREAMS,
                                         NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
                                         recv_abort_flag.clone(),
+                                        recv_pause_flag.clone(),
                                         prog_cb,
                                     );
                                     let tcp_reads: Vec<_> =
@@ -1526,6 +1745,7 @@ pub(crate) async fn run_desktop_receive_with_sink(
                                         1,
                                         NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
                                         recv_abort_flag.clone(),
+                                        recv_pause_flag.clone(),
                                         prog_cb,
                                     );
                                     recv_pipe_opt = Some(pipe);
@@ -1551,6 +1771,20 @@ pub(crate) async fn run_desktop_receive_with_sink(
                                         let _ = ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))).await;
                                     }
                                 }
+                            } else if kind == "pause" || kind == "resume" {
+                                let paused = kind == "pause";
+                                recv_pause_flag.store(paused, Ordering::Release);
+                                if paused {
+                                    if pause_started.is_none() {
+                                        pause_started = Some(Instant::now());
+                                    }
+                                } else if let Some(ps) = pause_started.take() {
+                                    paused_duration += ps.elapsed();
+                                }
+                                sink.emit("freesend://recv-event", serde_json::json!({
+                                    "kind": "paused",
+                                    "paused": paused,
+                                }));
                             } else if kind == "cancel" {
                                 let _ = recv_stop_tx.send(true);
                                 if let Some(ref rp) = recv_pipe_opt {
@@ -1586,7 +1820,14 @@ pub(crate) async fn run_desktop_receive_with_sink(
                                 if let Some(pipe) = recv_pipe_opt.take() {
                                     match pipe.finish().await {
                                         Ok(received_total) => {
-                                            let elapsed = transfer_started.elapsed().as_secs_f64().max(0.01);
+                                            if let Some(ps) = pause_started.take() {
+                                                paused_duration += ps.elapsed();
+                                            }
+                                            let elapsed = transfer_started
+                                                .elapsed()
+                                                .saturating_sub(paused_duration)
+                                                .as_secs_f64()
+                                                .max(0.01);
                                             let avg_speed = (received_total.saturating_sub(resumed_bytes_total) as f64) / elapsed;
                                             let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
                                             let enc = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
@@ -1716,6 +1957,21 @@ mod tests {
         assert!(mgr.has_active_session().await);
         drop(g2);
         assert!(!mgr.has_active_session().await);
+
+        let (_tx, rx) = oneshot::channel::<String>();
+        *mgr.pending_accept.lock().await = Some(_tx);
+        mgr.decline_pending().await;
+        assert!(rx.await.is_err());
+
+        let (pflag, mut prx) = mgr.register_peer_pause("peer-a").await;
+        assert!(!pflag.load(Ordering::Acquire));
+        mgr.set_paused(true, Some("peer-a")).await;
+        assert!(pflag.load(Ordering::Acquire));
+        assert_eq!(prx.recv().await, Some(true));
+        mgr.set_paused(false, None).await;
+        assert!(!pflag.load(Ordering::Acquire));
+        assert_eq!(prx.recv().await, Some(false));
+        mgr.remove_peer_pause("peer-a").await;
     }
 
     #[test]

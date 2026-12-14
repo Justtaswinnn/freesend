@@ -277,6 +277,24 @@ async fn accept_desktop_receive(
 }
 
 #[tauri::command]
+async fn decline_desktop_receive(
+    manager: State<'_, Arc<DesktopSessionManager>>,
+) -> Result<(), String> {
+    manager.decline_pending().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_desktop_paused(
+    manager: State<'_, Arc<DesktopSessionManager>>,
+    paused: bool,
+    peer_id: Option<String>,
+) -> Result<(), String> {
+    manager.set_paused(paused, peer_id.as_deref()).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn stop_desktop_session(manager: State<'_, Arc<DesktopSessionManager>>) -> Result<(), String> {
     manager.cancel_active().await;
     Ok(())
@@ -387,6 +405,8 @@ pub fn run() {
             start_desktop_send,
             start_desktop_receive,
             accept_desktop_receive,
+            decline_desktop_receive,
+            set_desktop_paused,
             stop_desktop_session,
             check_for_updates,
             install_update,

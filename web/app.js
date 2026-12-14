@@ -941,6 +941,7 @@ class PeerLink {
     this.sentKeyExchange = false;
     this.closed = false;
     this.binaryQueue = Promise.resolve();
+    this.sendChain = Promise.resolve();
   }
 
   sendSignal(obj) {
@@ -1093,7 +1094,7 @@ class PeerLink {
   async sendEncrypted(frameType, plaintext, metaA = 0, metaB = 0) {
     if (this.closed || !this.aesKey) throw new Error('Peer link not ready');
     const seq = this.sendSeq++;
-    const frame = await encryptFrame({
+    const encryptPromise = encryptFrame({
       aesKey: this.aesKey,
       frameType,
       senderRole: this.localRole,
@@ -1102,13 +1103,25 @@ class PeerLink {
       metaB,
       plaintext,
     });
-    await this.waitForDrain();
-    if (this.transportMode === 'webrtc' && this.dc?.readyState === 'open') {
-      this.dc.send(frame);
-    } else if (this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(wrapRelayFrame(this.remotePeerId, frame));
-    } else {
-      throw new Error('Transport disconnected');
+    const prev = this.sendChain;
+    let releaseChain;
+    this.sendChain = new Promise((resolve) => {
+      releaseChain = resolve;
+    });
+    try {
+      const [frame] = await Promise.all([encryptPromise, prev]);
+      if (this.closed || !this.aesKey) throw new Error('Peer link not ready');
+      await this.waitForDrain();
+      if (this.closed) throw new Error('Transport closed');
+      if (this.transportMode === 'webrtc' && this.dc?.readyState === 'open') {
+        this.dc.send(frame);
+      } else if (this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(wrapRelayFrame(this.remotePeerId, frame));
+      } else {
+        throw new Error('Transport disconnected');
+      }
+    } finally {
+      releaseChain();
     }
   }
 
@@ -1190,32 +1203,85 @@ class PeerLink {
 // ---------- SEND ROOM CONTROLLER (Supports 1-to-1 & Multi-Recipient) ----------
 let activeSendRoom = null;
 
+function createSpeedEstimator() {
+  let winStart = performance.now();
+  let winBytes = 0;
+  let emaBps = 0;
+  return {
+    reset() {
+      winStart = performance.now();
+      winBytes = 0;
+      emaBps = 0;
+    },
+    record(bytes) {
+      winBytes += bytes;
+      const now = performance.now();
+      const secs = (now - winStart) / 1000;
+      if (secs >= 0.4 && winBytes > 0) {
+        const inst = winBytes / secs;
+        emaBps = emaBps <= 0 ? inst : 0.45 * inst + 0.55 * emaBps;
+        winStart = now;
+        winBytes = 0;
+        return emaBps;
+      }
+      if (emaBps > 0) return emaBps;
+      if (secs >= 0.05 && winBytes > 0) return winBytes / secs;
+      return 0;
+    },
+  };
+}
+
 function renderSendPeers(room) {
   if (!room) return;
   const entries = [...room.peers.values()];
   if (entries.length === 0) {
     els.sendPeersListWrap.classList.add('hidden');
+    els.sendPeersList.innerHTML = '';
     els.sendPeerStatus.textContent = 'Waiting for recipient...';
     return;
   }
   els.sendPeersListWrap.classList.remove('hidden');
   els.sendPeerStatus.textContent = `${entries.length} recipient${entries.length === 1 ? '' : 's'} connected`;
 
-  els.sendPeersList.innerHTML = entries
-    .map((p) => {
-      const pct = room.totalBytes > 0 ? Math.min(100, (p.sentBytes / room.totalBytes) * 100).toFixed(1) : '100';
-      return `<li class="file-item">
+  const existingById = new Map();
+  for (const child of [...els.sendPeersList.children]) {
+    const pid = child.dataset?.peerId;
+    if (pid && room.peers.has(pid)) {
+      existingById.set(pid, child);
+    } else {
+      child.remove();
+    }
+  }
+
+  for (const p of entries) {
+    const pct = room.totalBytes > 0 ? Math.min(100, (p.sentBytes / room.totalBytes) * 100).toFixed(1) : '100';
+    let li = existingById.get(p.id);
+    if (!li) {
+      li = document.createElement('li');
+      li.className = 'file-item';
+      li.dataset.peerId = p.id;
+      li.innerHTML = `
         <span class="file-item-name">
-          <strong>${escapeHtml(p.link.peerName)}</strong>
-          <span class="sas-code">${escapeHtml(p.link.safetyCode || 'Handshake...')}</span>
-          <span class="pill">${escapeHtml(p.link.transportMode || 'Connecting')}</span>
-          <span>${escapeHtml(p.statusText)}</span>
+          <strong data-field="name"></strong>
+          <span class="sas-code" data-field="sas"></span>
+          <span class="pill" data-field="transport"></span>
+          <span data-field="status"></span>
         </span>
-        <span class="file-item-size">${pct}% (${formatBytes(p.sentBytes)})</span>
-        ${p.transferring ? `<button class="btn btn-secondary btn-xs" data-peer-pause="${escapeHtml(p.id)}" type="button">${p.paused ? 'Resume' : 'Pause'}</button>` : ''}
-      </li>`;
-    })
-    .join('');
+        <span class="file-item-size" data-field="size"></span>
+        <button class="btn btn-secondary btn-xs hidden" data-peer-pause="${escapeHtml(p.id)}" type="button">Pause</button>
+      `;
+      els.sendPeersList.appendChild(li);
+    }
+    li.querySelector('[data-field="name"]').textContent = p.link.peerName;
+    li.querySelector('[data-field="sas"]').textContent = p.link.safetyCode || 'Handshake...';
+    li.querySelector('[data-field="transport"]').textContent = p.link.transportMode || 'Connecting';
+    li.querySelector('[data-field="status"]').textContent = p.statusText;
+    li.querySelector('[data-field="size"]').textContent = `${pct}% (${formatBytes(p.sentBytes)})`;
+    const pauseBtn = li.querySelector('[data-peer-pause]');
+    pauseBtn.dataset.peerPause = p.id;
+    pauseBtn.classList.toggle('hidden', !p.transferring);
+    pauseBtn.textContent = p.paused ? 'Resume' : 'Pause';
+  }
 }
 
 els.sendPeersList.addEventListener('click', async (e) => {
@@ -1223,9 +1289,15 @@ els.sendPeersList.addEventListener('click', async (e) => {
   if (!btn || !activeSendRoom) return;
   const peerState = activeSendRoom.peers.get(btn.dataset.peerPause);
   if (!peerState) return;
-  peerState.paused = !peerState.paused;
-  await peerState.link.sendControl({ kind: peerState.paused ? 'pause' : 'resume' }).catch(() => { });
+  const nextPaused = !peerState.paused;
+  peerState.paused = nextPaused;
+  peerState.statusText = nextPaused ? 'Paused' : 'Streaming...';
   renderSendPeers(activeSendRoom);
+  if (activeSendRoom.native && isTauriDesktop) {
+    await tauriInvoke('set_desktop_paused', { paused: nextPaused, peerId: peerState.id }).catch(() => { });
+  } else {
+    await peerState.link.sendControl({ kind: nextPaused ? 'pause' : 'resume' }).catch(() => { });
+  }
 });
 
 els.startShareBtn.addEventListener('click', async () => {
@@ -1270,6 +1342,7 @@ els.startShareBtn.addEventListener('click', async () => {
       els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${getShareSignalUrl()}`;
       els.sendPeerStatus.textContent = 'Binding P2P QUIC NAT hole-punching + LAN relay...';
       activeSendRoom = { native: true, joinCode, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
+      renderSendPeers(activeSendRoom);
     } catch (err) {
       toast(`Desktop send failed: ${err}`);
     }
@@ -1445,6 +1518,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
   peerState.statusText = 'Streaming...';
   setTransferPulse(true);
   let lastRender = 0;
+  const speedEst = createSpeedEstimator();
 
   try {
     for (let fileIndex = 0; fileIndex < room.filesSnapshot.length; fileIndex++) {
@@ -1465,14 +1539,21 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
         peerState.ackedByFile.set(fileIndex, resumeOffset);
       }
 
+      speedEst.reset();
       const chunkSize = peerState.link.transportMode === 'relay' ? 512 * 1024 : CHUNK_SIZE;
       const maxWindow = peerState.link.transportMode === 'relay' ? 16 * 1024 * 1024 : WINDOW_BYTES;
       let offset = resumeOffset;
       const pendingSends = [];
+      let wasPaused = false;
       while (offset < file.size) {
         if (peerState.cancelled || room.closed || peerState.link.closed) return;
         while (peerState.paused && !peerState.cancelled && !room.closed) {
+          wasPaused = true;
           await new Promise((r) => setTimeout(r, 80));
+        }
+        if (wasPaused) {
+          wasPaused = false;
+          speedEst.reset();
         }
 
         while (!peerState.cancelled && !room.closed) {
@@ -1498,10 +1579,14 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
 
         offset = end;
         peerState.sentBytes += chunkBytes.byteLength;
+        const speed = speedEst.record(chunkBytes.byteLength);
 
         const now = performance.now();
         if (now - lastRender > 150) {
           lastRender = now;
+          if (!peerState.paused) {
+            peerState.statusText = speed > 0 ? `${formatBytes(speed)}/s • ${file.name}` : `Streaming ${file.name}`;
+          }
           renderSendPeers(room);
         }
       }
@@ -1545,6 +1630,8 @@ function stopSendingRoom(reason = 'Stopped') {
     try { activeSendRoom.ws?.close(); } catch { }
     activeSendRoom = null;
   }
+  els.sendPeersList.innerHTML = '';
+  els.sendPeersListWrap.classList.add('hidden');
   els.startShareBtn.classList.remove('hidden');
   els.stopShareBtn.classList.add('hidden');
 }
@@ -1691,7 +1778,14 @@ async function connectReceiver(rawInput) {
   const targetSignalUrl = parsed.primary;
 
   if (isTauriDesktop) {
-    activeRecv = { native: true, manifest: [], totalBytes: 0, link: { peerName: 'Sender', safetyCode: null } };
+    activeRecv = {
+      native: true,
+      manifest: [],
+      totalBytes: 0,
+      paused: false,
+      accepted: false,
+      link: { peerName: 'Sender', safetyCode: null },
+    };
     try {
       await tauriInvoke('start_desktop_receive', {
         serverUrl: targetSignalUrl,
@@ -1728,6 +1822,7 @@ async function connectReceiver(rawInput) {
     dirHandle: null,
     singleWriter: null,
     startedAt: 0,
+    speedEst: createSpeedEstimator(),
     paused: false,
     cancelled: false,
   };
@@ -1810,6 +1905,8 @@ async function connectReceiver(rawInput) {
         } else if (msg.kind === 'transfer-complete') {
           setTransferPulse(false);
           await link.sendControl({ kind: 'transfer-ack' }).catch(() => { });
+          els.recvPauseBtn.classList.add('hidden');
+          els.recvCancelBtn.classList.add('hidden');
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
           els.recvProgressLabel.textContent = 'Saved & SHA-256 verified!';
           els.recvProgressPct.textContent = '100%';
@@ -1824,9 +1921,14 @@ async function connectReceiver(rawInput) {
         } else if (msg.kind === 'pause') {
           state.paused = true;
           els.recvPauseBtn.textContent = 'Resume';
+          els.recvStatusPill.textContent = 'Paused';
+          els.recvProgressSpeed.textContent = 'Paused';
         } else if (msg.kind === 'resume') {
           state.paused = false;
+          state.speedEst.reset();
           els.recvPauseBtn.textContent = 'Pause';
+          els.recvStatusPill.textContent = 'Streaming to disk...';
+          els.recvProgressSpeed.textContent = 'Resuming...';
         } else if (msg.kind === 'cancel') {
           toast('Transfer cancelled by sender');
           stopReceiving('Cancelled');
@@ -1872,16 +1974,21 @@ async function connectReceiver(rawInput) {
           state.chunksSinceAck.set(fileIndex, countSinceAck);
         }
 
-        const elapsed = Math.max((performance.now() - state.startedAt) / 1000, 0.05);
-        const speed = state.receivedTotal / elapsed;
-        const remaining = state.totalBytes - state.receivedTotal;
+        const speed = state.speedEst.record(data.byteLength);
+        const remaining = Math.max(0, state.totalBytes - state.receivedTotal);
         const pct = state.totalBytes > 0 ? Math.min(100, (state.receivedTotal / state.totalBytes) * 100) : 100;
 
         els.recvProgressLabel.textContent = `Receiving ${meta.relativePath || meta.name}`;
         els.recvProgressPct.textContent = `${pct.toFixed(1)}%`;
         els.recvProgressFill.style.width = `${pct}%`;
         els.recvProgressBytes.textContent = `${formatBytes(state.receivedTotal)} / ${formatBytes(state.totalBytes)}`;
-        els.recvProgressSpeed.textContent = `${formatBytes(speed)}/s • ETA ${formatDuration(remaining / Math.max(speed, 1))}`;
+        if (state.paused) {
+          els.recvProgressSpeed.textContent = 'Paused';
+        } else if (speed > 0) {
+          els.recvProgressSpeed.textContent = `${formatBytes(speed)}/s • ETA ${formatDuration(remaining / speed)}`;
+        } else {
+          els.recvProgressSpeed.textContent = 'Calculating...';
+        }
       },
       onClose: (reason) => {
         if (activeRecv === state) {
@@ -1962,9 +2069,13 @@ els.acceptFilesBtn.addEventListener('click', async () => {
       }
       outDir = Array.isArray(picked) ? picked[0] : picked;
     }
+    activeRecv.accepted = true;
+    activeRecv.paused = false;
     els.recvDecisionBar.classList.add('hidden');
     els.recvProgressBox.classList.remove('hidden');
-    els.recvPauseBtn.classList.add('hidden');
+    els.recvPauseBtn.classList.remove('hidden');
+    els.recvPauseBtn.textContent = 'Pause';
+    els.recvCancelBtn.classList.remove('hidden');
     els.recvProgressFill.style.width = '0%';
     els.recvProgressPct.textContent = '0%';
     els.recvProgressLabel.textContent = 'Connecting stream...';
@@ -1990,11 +2101,15 @@ els.acceptFilesBtn.addEventListener('click', async () => {
   }
 
   activeRecv.startedAt = performance.now();
+  activeRecv.speedEst?.reset?.();
   activeRecv.accepted = true;
+  activeRecv.paused = false;
   setTransferPulse(true);
   els.recvDecisionBar.classList.add('hidden');
   els.recvProgressBox.classList.remove('hidden');
   els.recvPauseBtn.classList.remove('hidden');
+  els.recvPauseBtn.textContent = 'Pause';
+  els.recvCancelBtn.classList.remove('hidden');
   els.recvStatusPill.textContent = 'Streaming to disk...';
   await activeRecv.link.sendControl({ kind: 'accept', offsets: {} });
 });
@@ -2027,10 +2142,14 @@ els.resumeFileBtn.addEventListener('click', async () => {
       resumeOffset: existing.size,
     });
     activeRecv.startedAt = performance.now();
+    activeRecv.speedEst?.reset?.();
     activeRecv.accepted = true;
+    activeRecv.paused = false;
     els.recvDecisionBar.classList.add('hidden');
     els.recvProgressBox.classList.remove('hidden');
     els.recvPauseBtn.classList.remove('hidden');
+    els.recvPauseBtn.textContent = 'Pause';
+    els.recvCancelBtn.classList.remove('hidden');
     els.recvStatusPill.textContent = `Resuming from ${formatBytes(existing.size)}...`;
     await activeRecv.link.sendControl({ kind: 'accept', offsets: { 0: existing.size } });
   } catch (err) {
@@ -2039,15 +2158,33 @@ els.resumeFileBtn.addEventListener('click', async () => {
 });
 
 els.declineFilesBtn.addEventListener('click', async () => {
+  if (activeRecv?.native && isTauriDesktop) {
+    await tauriInvoke('decline_desktop_receive').catch(() => { });
+    stopReceiving('Declined', { notifyNative: false });
+    return;
+  }
   await activeRecv?.link?.sendControl?.({ kind: 'decline' })?.catch(() => { });
   stopReceiving('Declined');
 });
 
 els.recvPauseBtn.addEventListener('click', async () => {
-  if (!activeRecv || activeRecv.native) return;
-  activeRecv.paused = !activeRecv.paused;
-  els.recvPauseBtn.textContent = activeRecv.paused ? 'Resume' : 'Pause';
-  await activeRecv.link?.sendControl?.({ kind: activeRecv.paused ? 'pause' : 'resume' })?.catch(() => { });
+  if (!activeRecv) return;
+  const nextPaused = !activeRecv.paused;
+  activeRecv.paused = nextPaused;
+  els.recvPauseBtn.textContent = nextPaused ? 'Resume' : 'Pause';
+  if (nextPaused) {
+    els.recvStatusPill.textContent = 'Paused';
+    els.recvProgressSpeed.textContent = 'Paused';
+  } else {
+    activeRecv.speedEst?.reset?.();
+    els.recvStatusPill.textContent = activeRecv.native ? 'Streaming to SSD via Rust...' : 'Streaming to disk...';
+    els.recvProgressSpeed.textContent = 'Resuming...';
+  }
+  if (activeRecv.native && isTauriDesktop) {
+    await tauriInvoke('set_desktop_paused', { paused: nextPaused }).catch(() => { });
+    return;
+  }
+  await activeRecv.link?.sendControl?.({ kind: nextPaused ? 'pause' : 'resume' })?.catch(() => { });
 });
 
 els.recvCancelBtn.addEventListener('click', async () => {
@@ -2336,7 +2473,17 @@ async function initDesktopBridge() {
           if (p) {
             p.sentBytes = payload.sentBytes;
             p.transferring = true;
-            p.statusText = `${formatBytes(payload.speed)}/s • ${payload.file}`;
+            if (!p.paused) {
+              const speedNote = payload.speed > 0 ? `${formatBytes(payload.speed)}/s • ` : '';
+              p.statusText = `${speedNote}${payload.file}`;
+            }
+            renderSendPeers(activeSendRoom);
+          }
+        } else if (payload.kind === 'peer-paused') {
+          const p = activeSendRoom.peers.get(payload.peerId);
+          if (p) {
+            p.paused = Boolean(payload.paused);
+            p.statusText = p.paused ? 'Paused' : 'Streaming...';
             renderSendPeers(activeSendRoom);
           }
         } else if (payload.kind === 'peer-complete') {
@@ -2373,6 +2520,7 @@ async function initDesktopBridge() {
         } else if (payload.kind === 'manifest') {
           activeRecv.manifest = payload.files || [];
           activeRecv.totalBytes = payload.totalBytes || 0;
+          activeRecv.paused = false;
           if (payload.text) {
             els.recvTextBox.classList.remove('hidden');
             els.recvTextContent.textContent = payload.text;
@@ -2394,16 +2542,34 @@ async function initDesktopBridge() {
             els.disconnectRecvBtn.classList.add('hidden');
             toast('Encrypted text delivered & verified!');
           }
+        } else if (payload.kind === 'paused') {
+          activeRecv.paused = Boolean(payload.paused);
+          els.recvPauseBtn.textContent = activeRecv.paused ? 'Resume' : 'Pause';
+          if (activeRecv.paused) {
+            els.recvStatusPill.textContent = 'Paused';
+            els.recvProgressSpeed.textContent = 'Paused';
+          } else {
+            els.recvStatusPill.textContent = 'Streaming to SSD via Rust...';
+            els.recvProgressSpeed.textContent = 'Resuming...';
+          }
         } else if (payload.kind === 'progress') {
           const pct = payload.totalBytes > 0 ? Math.min(100, (payload.receivedBytes / payload.totalBytes) * 100) : 100;
-          const rem = payload.totalBytes - payload.receivedBytes;
+          const rem = Math.max(0, payload.totalBytes - payload.receivedBytes);
           els.recvProgressLabel.textContent = `Receiving ${payload.file}`;
           els.recvProgressPct.textContent = `${pct.toFixed(1)}%`;
           els.recvProgressFill.style.width = `${pct}%`;
           els.recvProgressBytes.textContent = `${formatBytes(payload.receivedBytes)} / ${formatBytes(payload.totalBytes)}`;
-          els.recvProgressSpeed.textContent = `${formatBytes(payload.speed)}/s • ETA ${formatDuration(rem / Math.max(payload.speed, 1))}`;
+          if (activeRecv.paused) {
+            els.recvProgressSpeed.textContent = 'Paused';
+          } else if (payload.speed > 0) {
+            els.recvProgressSpeed.textContent = `${formatBytes(payload.speed)}/s • ETA ${formatDuration(rem / payload.speed)}`;
+          } else {
+            els.recvProgressSpeed.textContent = 'Calculating...';
+          }
         } else if (payload.kind === 'complete') {
           setTransferPulse(false);
+          els.recvPauseBtn.classList.add('hidden');
+          els.recvCancelBtn.classList.add('hidden');
           els.recvStatusPill.textContent = 'SHA-256 Verified ✓';
           const speedNote = payload.avgSpeed ? ` (${formatBytes(payload.avgSpeed)}/s avg)` : '';
           els.recvProgressLabel.textContent = `Saved to ${payload.outDir}!`;

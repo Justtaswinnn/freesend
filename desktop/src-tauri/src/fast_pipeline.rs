@@ -80,7 +80,16 @@ pub fn tune_tcp_stream(stream: &TcpStream) {
 /// Collect reachable local IPv4 addresses for LAN/loopback TCP endpoint advertisement.
 pub fn collect_local_ipv4s() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
-    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+    for target in [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "192.168.137.1:80",
+        "172.20.10.1:80",
+        "172.16.0.1:80",
+        "10.0.0.1:80",
+    ] {
         if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
@@ -104,11 +113,33 @@ pub fn build_tcp_candidates(
     embedded_port: Option<u16>,
     wan_info: Option<&WanPortInfo>,
 ) -> Vec<String> {
+    build_tcp_candidates_with_ips(ephemeral_port, embedded_port, wan_info, &[])
+}
+
+pub fn build_tcp_candidates_with_ips(
+    ephemeral_port: Option<u16>,
+    embedded_port: Option<u16>,
+    wan_info: Option<&WanPortInfo>,
+    extra_ips: &[IpAddr],
+) -> Vec<String> {
     let mut out = Vec::new();
-    let local_ips = collect_local_ipv4s();
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for &ip in extra_ips {
+        if let IpAddr::V4(v4) = ip {
+            if !v4.is_loopback() && !v4.is_unspecified() && !ips.contains(&IpAddr::V4(v4)) {
+                ips.push(IpAddr::V4(v4));
+            }
+        }
+    }
+    for v4 in collect_local_ipv4s() {
+        let ip = IpAddr::V4(v4);
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
 
     for port in [ephemeral_port, embedded_port].into_iter().flatten() {
-        for ip in &local_ips {
+        for ip in &ips {
             let s = format!("{ip}:{port}");
             if !out.contains(&s) {
                 out.push(s);
@@ -252,9 +283,13 @@ pub async fn connect_tcp_v2_streams(
     let mut handles = Vec::with_capacity(count.saturating_sub(1));
     for idx in 1..count {
         handles.push(tokio::spawn(async move {
-            connect_and_auth_single_tcp_v2(addr, session_id, auth_key, idx as u32)
-                .await
-                .map(|s| (idx as u32, s))
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                connect_and_auth_single_tcp_v2(addr, session_id, auth_key, idx as u32),
+            )
+            .await
+            .map_err(|_| "TCP secondary stream timeout".to_string())?
+            .map(|s| (idx as u32, s))
         }));
     }
     for h in handles {
@@ -281,7 +316,7 @@ async fn probe_fastest_tcp_endpoint(
         let tx_c = tx.clone();
         tokio::spawn(async move {
             if let Ok(Ok(sock)) = tokio::time::timeout(
-                Duration::from_millis(450),
+                Duration::from_millis(1500),
                 connect_and_auth_single_tcp_v2(addr, session_id, auth_key, stream_idx),
             )
             .await
@@ -510,6 +545,67 @@ pub struct SendChunkWork {
     pub rel_path: String,
 }
 
+/// Exponential moving-average speed estimator that resets cleanly on pause or long setup delays.
+pub struct SpeedTracker {
+    window_start: Instant,
+    window_bytes: u64,
+    ema_bps: f64,
+    last_emit: Instant,
+}
+
+impl SpeedTracker {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            window_start: now,
+            window_bytes: 0,
+            ema_bps: 0.0,
+            last_emit: now,
+        }
+    }
+
+    pub fn reset_window(&mut self) {
+        let now = Instant::now();
+        self.window_start = now;
+        self.window_bytes = 0;
+        self.ema_bps = 0.0;
+        self.last_emit = now;
+    }
+
+    pub fn record(&mut self, bytes: u64, force_emit: bool) -> Option<f64> {
+        self.window_bytes += bytes;
+        if self.last_emit.elapsed().as_millis() < 150 && !force_emit {
+            return None;
+        }
+        let now = Instant::now();
+        self.last_emit = now;
+        let win_secs = self.window_start.elapsed().as_secs_f64();
+        if win_secs >= 0.4 && self.window_bytes > 0 {
+            let inst = (self.window_bytes as f64) / win_secs;
+            self.ema_bps = if self.ema_bps <= 0.0 {
+                inst
+            } else {
+                0.45 * inst + 0.55 * self.ema_bps
+            };
+            self.window_start = now;
+            self.window_bytes = 0;
+            Some(self.ema_bps)
+        } else if self.ema_bps > 0.0 {
+            Some(self.ema_bps)
+        } else if win_secs > 0.01 && self.window_bytes > 0 {
+            Some((self.window_bytes as f64) / win_secs.max(0.05))
+        } else {
+            None
+        }
+    }
+}
+
+pub async fn wait_if_paused_async(pause_flag: &AtomicBool, abort_flag: &AtomicBool) {
+    while pause_flag.load(Ordering::Acquire) && !abort_flag.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
 /// High-speed pipelined sender: sequential `std::fs` Reader thread -> `ring` SHA-256 Hasher thread
 /// -> `num_workers` parallel encrypt+transmit async tasks.
 #[allow(clippy::too_many_arguments)]
@@ -521,6 +617,7 @@ pub async fn run_pipelined_send<W, F, P>(
     payload_prefix_bytes: usize,
     pool_size: usize,
     abort_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
     file_done_tx: mpsc::UnboundedSender<FileDoneDigest>,
     progress_cb: P,
@@ -546,28 +643,29 @@ where
         .map(|(i, f)| offsets.get(&(i as u32)).copied().unwrap_or(0).min(f.size))
         .sum();
     let sent_counter = Arc::new(AtomicU64::new(resumed_bytes));
-    let newly_sent_counter = Arc::new(AtomicU64::new(0));
-    let started = Instant::now();
-    let last_emit_ms = Arc::new(AtomicU64::new(0));
+    let speed_tracker = Arc::new(StdMutex::new(SpeedTracker::new()));
+    let was_paused = Arc::new(AtomicBool::new(false));
     let progress_cb = Arc::new(progress_cb);
 
     let on_chunk_sent: Arc<dyn Fn(u64, &str) + Send + Sync> = {
         let sent_c = sent_counter.clone();
-        let newly_c = newly_sent_counter.clone();
-        let last_ms = last_emit_ms.clone();
+        let tracker_c = speed_tracker.clone();
+        let pause_c = pause_flag.clone();
+        let was_p_c = was_paused.clone();
         let cb = progress_cb.clone();
         Arc::new(move |bytes: u64, rel_path: &str| {
             let total_sent = sent_c.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            let newly = newly_c.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let prev = last_ms.load(Ordering::Relaxed);
-            if (elapsed_ms.saturating_sub(prev) >= 120 || total_sent == total_bytes)
-                && last_ms
-                    .compare_exchange(prev, elapsed_ms, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                let secs = (elapsed_ms as f64 / 1000.0).max(0.05);
-                cb(total_sent, total_bytes, (newly as f64) / secs, rel_path);
+            if pause_c.load(Ordering::Acquire) {
+                was_p_c.store(true, Ordering::Release);
+                return;
+            }
+            let mut st = tracker_c.lock().unwrap();
+            if was_p_c.swap(false, Ordering::AcqRel) {
+                st.reset_window();
+            }
+            if let Some(bps) = st.record(bytes, total_sent == total_bytes) {
+                drop(st);
+                cb(total_sent, total_bytes, bps, rel_path);
             }
         })
     };
@@ -589,6 +687,8 @@ where
     let offsets_owned = offsets;
     let pool_reader = pool.clone();
     let abort_reader = abort_flag.clone();
+    let pause_reader = pause_flag.clone();
+    let tracker_reader = speed_tracker.clone();
     let reader_handle = std::thread::spawn(move || -> Result<(), String> {
         for (idx, f) in files_owned.iter().enumerate() {
             if abort_reader.load(Ordering::Acquire) {
@@ -599,6 +699,9 @@ where
             let path = Path::new(&f.full_path);
 
             let prefix_hasher = hash_file_prefix_ring_sync(path, resume_off)?;
+            if idx == 0 {
+                tracker_reader.lock().unwrap().reset_window();
+            }
             if r2h_tx
                 .send(ReaderToHasherMsg::FileStart { prefix_hasher })
                 .is_err()
@@ -615,6 +718,9 @@ where
                 }
                 let mut offset = resume_off;
                 while offset < f.size {
+                    while pause_reader.load(Ordering::Acquire) && !abort_reader.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
                     if abort_reader.load(Ordering::Acquire) {
                         return Ok(());
                     }
@@ -872,6 +978,7 @@ impl ReceivePipelineHandle {
         num_streams: usize,
         buf_capacity: usize,
         abort_flag: Arc<AtomicBool>,
+        pause_flag: Arc<AtomicBool>,
         progress_cb: impl Fn(u64, u64, f64, &str) + Send + Sync + 'static,
     ) -> Self {
         let mut stream_pools = Vec::with_capacity(num_streams);
@@ -950,6 +1057,7 @@ impl ReceivePipelineHandle {
 
         let pools_abort = stream_pools.clone();
         let abort_reasm = abort_flag.clone();
+        let pause_reasm = pause_flag.clone();
         let reassembler_handle = std::thread::spawn(move || -> Result<u64, String> {
             let total_bytes: u64 = manifest.iter().map(|f| f.size).sum();
             let mut received_total: u64 = manifest
@@ -957,9 +1065,8 @@ impl ReceivePipelineHandle {
                 .enumerate()
                 .map(|(i, f)| resume_offsets.get(&(i as u32)).copied().unwrap_or(0).min(f.size))
                 .sum();
-            let mut newly_received: u64 = 0;
-            let started = Instant::now();
-            let mut last_emit = Instant::now();
+            let mut speed_tracker = SpeedTracker::new();
+            let mut was_paused = false;
 
             let mut cur_file_idx: usize = 0;
             let mut cur_offset: u64 = 0;
@@ -1093,10 +1200,15 @@ impl ReceivePipelineHandle {
             }
 
             advance_finished_files!();
+            // Exclude prefix resume hashing duration from initial live download speed
+            speed_tracker.reset_window();
 
             while cur_file_idx < manifest.len() {
                 if abort_reasm.load(Ordering::Acquire) {
                     return Err("Transfer cancelled".to_string());
+                }
+                if pause_reasm.load(Ordering::Acquire) {
+                    was_paused = true;
                 }
                 while let Ok(d) = file_done_rx.try_recv() {
                     expected_hashes.insert(d.file_index, d.sha256);
@@ -1160,17 +1272,17 @@ impl ReceivePipelineHandle {
 
                     cur_offset += data_len as u64;
                     received_total += data_len as u64;
-                    newly_received += data_len as u64;
 
-                    if last_emit.elapsed().as_millis() >= 120 || received_total == total_bytes {
-                        last_emit = Instant::now();
-                        let secs = started.elapsed().as_secs_f64().max(0.05);
-                        progress_cb(
-                            received_total,
-                            total_bytes,
-                            (newly_received as f64) / secs,
-                            &meta.relative_path,
-                        );
+                    if pause_reasm.load(Ordering::Acquire) {
+                        was_paused = true;
+                    } else {
+                        if was_paused {
+                            was_paused = false;
+                            speed_tracker.reset_window();
+                        }
+                        if let Some(bps) = speed_tracker.record(data_len as u64, received_total == total_bytes) {
+                            progress_cb(received_total, total_bytes, bps, &meta.relative_path);
+                        }
                     }
 
                     advance_finished_files!();
@@ -1232,6 +1344,45 @@ pub async fn send_over_framed_streams<S, Fut, Fin>(
     files: &[LocalFileEntry],
     offsets: HashMap<u32, u64>,
     abort_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    stop_rx: watch::Receiver<bool>,
+    file_done_tx: mpsc::UnboundedSender<FileDoneDigest>,
+    progress_cb: impl Fn(u64, u64, f64, &str) + Send + Sync + 'static,
+    finish_stream: Fin,
+) -> Result<(), String>
+where
+    S: AsyncWrite + Unpin + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+    Fin: Fn(S) -> Fut + Send + Sync + Clone + 'static,
+{
+    send_over_framed_streams_with_chunk_size(
+        streams,
+        cipher,
+        files,
+        offsets,
+        NATIVE_CHUNK_SIZE,
+        36,
+        abort_flag,
+        pause_flag,
+        stop_rx,
+        file_done_tx,
+        progress_cb,
+        finish_stream,
+    )
+    .await
+}
+
+/// Shared trait-generic sender over N parallel framed byte streams with explicit chunk size and pool depth.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_over_framed_streams_with_chunk_size<S, Fut, Fin>(
+    streams: Vec<S>,
+    cipher: Arc<SessionCipher>,
+    files: &[LocalFileEntry],
+    offsets: HashMap<u32, u64>,
+    chunk_size: usize,
+    pool_size: usize,
+    abort_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
     stop_rx: watch::Receiver<bool>,
     file_done_tx: mpsc::UnboundedSender<FileDoneDigest>,
     progress_cb: impl Fn(u64, u64, f64, &str) + Send + Sync + 'static,
@@ -1250,11 +1401,12 @@ where
     run_pipelined_send(
         files,
         offsets,
-        NATIVE_CHUNK_SIZE,
+        chunk_size,
         num_workers,
         PAYLOAD_PREFIX_LEN,
-        36,
+        pool_size,
         abort_flag.clone(),
+        pause_flag.clone(),
         stop_rx,
         file_done_tx,
         progress_cb,
@@ -1266,6 +1418,7 @@ where
                 .and_then(Option::take);
             let cipher_c = cipher.clone();
             let abort_c = abort_flag.clone();
+            let pause_c = pause_flag.clone();
             let fin_fn = finish_stream.clone();
             async move {
                 let mut stream =
@@ -1273,6 +1426,10 @@ where
                 let sender_role = ROLE_DATA_STREAM_BASE + wid as u32;
                 let mut seq: u64 = 1;
                 loop {
+                    wait_if_paused_async(&pause_c, &abort_c).await;
+                    if abort_c.load(Ordering::Acquire) {
+                        break;
+                    }
                     let work = {
                         let mut rx = work_rx.lock().await;
                         rx.recv().await
@@ -1280,6 +1437,7 @@ where
                     let Some(mut item) = work else {
                         break;
                     };
+                    wait_if_paused_async(&pause_c, &abort_c).await;
                     if abort_c.load(Ordering::Acquire) {
                         pool.give(item.buf);
                         break;
@@ -1498,6 +1656,7 @@ mod tests {
         offsets.insert(1u32, resume_off as u64);
 
         let abort_recv = Arc::new(AtomicBool::new(false));
+        let pause_recv = Arc::new(AtomicBool::new(false));
         let recv_pipe = ReceivePipelineHandle::start(
             out_dir.clone(),
             manifest,
@@ -1505,6 +1664,7 @@ mod tests {
             TCP_V2_STREAMS,
             NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
             abort_recv,
+            pause_recv,
             |_, _, _, _| {},
         );
         let recv_joins = spawn_framed_receivers(cli_streams, sb.cipher, &recv_pipe, stop_rx.clone());
@@ -1518,12 +1678,14 @@ mod tests {
         });
 
         let abort_send = Arc::new(AtomicBool::new(false));
+        let pause_send = Arc::new(AtomicBool::new(false));
         send_over_framed_streams(
             srv_streams,
             sa.cipher,
             &files,
             offsets,
             abort_send,
+            pause_send,
             stop_rx,
             done_tx,
             |_, _, _, _| {},
@@ -1544,5 +1706,26 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn speed_tracker_resets_after_delay_and_wait_if_paused_resumes() {
+        let mut tracker = SpeedTracker::new();
+        std::thread::sleep(Duration::from_millis(80));
+        // Simulating prefix-hash/pause reset before real streaming resumes
+        tracker.reset_window();
+        std::thread::sleep(Duration::from_millis(60));
+        let spd = tracker.record(1024 * 1024, true).unwrap_or(0.0);
+        assert!(spd > 1_000_000.0, "expected >1 MB/s after reset, got {spd}");
+
+        let pause = Arc::new(AtomicBool::new(true));
+        let abort = Arc::new(AtomicBool::new(false));
+        let p_c = pause.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            p_c.store(false, Ordering::Release);
+        });
+        wait_if_paused_async(&pause, &abort).await;
+        assert!(!pause.load(Ordering::Acquire));
     }
 }

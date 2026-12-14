@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::crypto::{create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame, SessionCipher};
 use crate::fast_pipeline::{
-    accept_authenticated_tcp_v2_streams, build_tcp_candidates, connect_tcp_v2_streams,
+    accept_authenticated_tcp_v2_streams, build_tcp_candidates_with_ips, connect_tcp_v2_streams,
     extract_iroh_peer_tcp_candidates, handle_embedded_fsend2_stream, scan_resume_offsets,
-    send_over_framed_streams, spawn_framed_receivers, EventSink, FileDoneDigest,
+    send_over_framed_streams_with_chunk_size, spawn_framed_receivers, EventSink, FileDoneDigest,
     ReceivePipelineHandle, TcpV2Router, TCP_V2_STREAMS,
 };
 use crate::protocol::{
@@ -30,7 +30,10 @@ pub const FREESEND_IROH_ALPN: &[u8] = b"freesend/p2p/1";
 const MAX_IROH_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HELLO_BYTES: usize = 32 * 1024;
 const QUIC_STREAM_MAGIC: &[u8; 4] = b"FSDQ";
-const DEFAULT_QUIC_DATA_STREAMS: usize = 4;
+const DIRECT_QUIC_DATA_STREAMS: usize = 2;
+const DIRECT_QUIC_CHUNK_SIZE: usize = 512 * 1024;
+const RELAY_QUIC_DATA_STREAMS: usize = 1;
+const RELAY_QUIC_CHUNK_SIZE: usize = 256 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,20 +46,15 @@ struct P2pHello {
 }
 
 fn high_throughput_quic_config() -> QuicTransportConfig {
-    let mut bbr = noq_proto::congestion::Bbr3Config::default();
-    bbr.initial_window(512 * 1024);
-
-    let mut ack = noq_proto::AckFrequencyConfig::default();
-    ack.ack_eliciting_threshold(VarInt::from_u32(32))
-        .max_ack_delay(Some(Duration::from_millis(2)));
+    let mut cubic = noq_proto::congestion::CubicConfig::default();
+    cubic.initial_window(512 * 1024);
 
     QuicTransportConfig::builder()
-        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
-        .send_window(64 * 1024 * 1024)
-        .congestion_controller_factory(Arc::new(bbr))
-        .ack_frequency_config(Some(ack))
-        .initial_rtt(Duration::from_millis(10))
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .send_window(32 * 1024 * 1024)
+        .congestion_controller_factory(Arc::new(cubic))
+        .initial_rtt(Duration::from_millis(50))
         .build()
 }
 
@@ -230,11 +228,6 @@ pub(crate) async fn run_iroh_send_with_sink(
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
-    let tcp_endpoints = Arc::new(build_tcp_candidates(
-        eph_port,
-        embedded_port,
-        wan_info.as_ref(),
-    ));
 
     let endpoint = Endpoint::builder(presets::N0)
         .transport_config(high_throughput_quic_config())
@@ -244,7 +237,15 @@ pub(crate) async fn run_iroh_send_with_sink(
         .map_err(|e| format!("Failed starting direct P2P endpoint: {e}"))?;
 
     let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.online()).await;
-    let ticket = EndpointTicket::new(endpoint.addr()).encode_string();
+    let endpoint_addr = endpoint.addr();
+    let extra_ips: Vec<std::net::IpAddr> = endpoint_addr.ip_addrs().map(|a| a.ip()).collect();
+    let tcp_endpoints = Arc::new(build_tcp_candidates_with_ips(
+        eph_port,
+        embedded_port,
+        wan_info.as_ref(),
+        &extra_ips,
+    ));
+    let ticket = EndpointTicket::new(endpoint_addr).encode_string();
     if let Some(ref tx) = ticket_tx {
         let _ = tx.send(Some(ticket.clone()));
     }
@@ -304,11 +305,13 @@ pub(crate) async fn run_iroh_send_with_sink(
                 let peer_stop_rx = stop_rx.clone();
                 let endpoints_clone = tcp_endpoints.clone();
                 let router_clone = tcp_router.clone();
+                let mgr_clone = manager.clone();
                 peers_counter.fetch_add(1, Ordering::SeqCst);
 
                 tokio::spawn(async move {
                     let _ = handle_iroh_send_connection(
                         sink_clone,
+                        mgr_clone,
                         incoming,
                         join_clone,
                         dev_clone,
@@ -334,6 +337,7 @@ pub(crate) async fn run_iroh_send_with_sink(
 #[allow(clippy::too_many_arguments)]
 async fn handle_iroh_send_connection(
     sink: EventSink,
+    manager: Arc<DesktopSessionManager>,
     incoming: iroh::endpoint::Incoming,
     join_code: String,
     device_name: String,
@@ -450,6 +454,9 @@ async fn handle_iroh_send_connection(
     let ctrl_send_arc = Arc::new(Mutex::new(ctrl_send));
     let (stream_abort_tx, stream_abort_rx) = watch::channel(false);
     let abort_flag = Arc::new(AtomicBool::new(false));
+    let (pause_flag, mut pause_cmd_rx) = manager.register_peer_pause(&peer_id).await;
+    let transfer_paused_ms = Arc::new(AtomicU64::new(0));
+    let mut pause_started: Option<Instant> = None;
     let mut transfer_started = false;
     let transfer_avg_speed = Arc::new(std::sync::Mutex::new(0.0f64));
 
@@ -467,6 +474,28 @@ async fn handle_iroh_send_connection(
                 conn.close(1u32.into(), b"sender-cancelled");
                 break;
             }
+            Some(paused) = pause_cmd_rx.recv() => {
+                pause_flag.store(paused, Ordering::Release);
+                if transfer_started {
+                    if paused {
+                        if pause_started.is_none() {
+                            pause_started = Some(Instant::now());
+                        }
+                    } else if let Some(ps) = pause_started.take() {
+                        transfer_paused_ms.fetch_add(ps.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                }
+                let ctrl_msg = if paused { br#"{"kind":"pause"}"#.as_slice() } else { br#"{"kind":"resume"}"#.as_slice() };
+                let _ = send_encrypted_ctrl(&ctrl_send_arc, &cipher, &send_seq_arc, ROLE_INITIATOR, ctrl_msg).await;
+                sink.emit(
+                    "freesend://send-event",
+                    serde_json::json!({
+                        "kind": "peer-paused",
+                        "peerId": peer_id,
+                        "paused": paused,
+                    }),
+                );
+            }
             frame_res = read_iroh_frame(&mut ctrl_recv, MAX_IROH_FRAME_BYTES) => {
                 let Ok(raw_frame) = frame_res else {
                     abort_flag.store(true, Ordering::Release);
@@ -483,8 +512,34 @@ async fn handle_iroh_send_connection(
                         continue;
                     };
                     let kind = ctrl_val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind == "accept" && !transfer_started {
+                    if kind == "pause" || kind == "resume" {
+                        let paused = kind == "pause";
+                        pause_flag.store(paused, Ordering::Release);
+                        if transfer_started {
+                            if paused {
+                                if pause_started.is_none() {
+                                    pause_started = Some(Instant::now());
+                                }
+                            } else if let Some(ps) = pause_started.take() {
+                                transfer_paused_ms.fetch_add(ps.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        sink.emit(
+                            "freesend://send-event",
+                            serde_json::json!({
+                                "kind": "peer-paused",
+                                "peerId": peer_id,
+                                "paused": paused,
+                            }),
+                        );
+                    } else if kind == "accept" && !transfer_started {
                         transfer_started = true;
+                        transfer_paused_ms.store(0, Ordering::Release);
+                        pause_started = if pause_flag.load(Ordering::Acquire) {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         let offsets: HashMap<u32, u64> = ctrl_val
                             .get("offsets")
                             .and_then(|v| v.as_object())
@@ -502,8 +557,13 @@ async fn handle_iroh_send_connection(
                         let stream_count = ctrl_val
                             .get("streams")
                             .and_then(|v| v.as_u64())
-                            .unwrap_or(DEFAULT_QUIC_DATA_STREAMS as u64)
+                            .unwrap_or(DIRECT_QUIC_DATA_STREAMS as u64)
                             .clamp(1, 8) as usize;
+                        let quic_chunk_size = ctrl_val
+                            .get("chunkSize")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(DIRECT_QUIC_CHUNK_SIZE as u64)
+                            .clamp(64 * 1024, NATIVE_CHUNK_SIZE as u64) as usize;
 
                         let auth_task_opt = tcp_auth_task.take();
                         let sink_c = sink.clone();
@@ -515,10 +575,12 @@ async fn handle_iroh_send_connection(
                         let peer_id_c = peer_id.clone();
                         let peer_name_c = peer_name.clone();
                         let abort_c = abort_flag.clone();
+                        let pause_c = pause_flag.clone();
                         let tcp_up_c = tcp_upgraded.clone();
                         let tcp_cancel_tx_c = tcp_cancel_tx.clone();
                         let mut peer_stop_c = stream_abort_rx.clone();
                         let avg_speed_c = transfer_avg_speed.clone();
+                        let paused_ms_c = transfer_paused_ms.clone();
 
                         tokio::spawn(async move {
                             let resumed_bytes: u64 = files_c
@@ -584,12 +646,15 @@ async fn handle_iroh_send_connection(
                                         Ok(Ok(Ok(pairs))) => {
                                             let write_halves: Vec<_> =
                                                 pairs.into_iter().map(|(_, s)| s.into_split().1).collect();
-                                            send_over_framed_streams(
+                                            send_over_framed_streams_with_chunk_size(
                                                 write_halves,
                                                 cipher_c.clone(),
                                                 &files_c,
                                                 offsets,
+                                                NATIVE_CHUNK_SIZE,
+                                                36,
                                                 abort_c.clone(),
+                                                pause_c.clone(),
                                                 peer_stop_c.clone(),
                                                 done_tx,
                                                 progress_cb,
@@ -652,12 +717,16 @@ async fn handle_iroh_send_connection(
                                         sends.push(s);
                                         recvs_keepalive.push(r);
                                     }
-                                    let r = send_over_framed_streams(
+                                    let q_pool = (stream_count * 8).max(8);
+                                    let r = send_over_framed_streams_with_chunk_size(
                                         sends,
                                         cipher_c.clone(),
                                         &files_c,
                                         offsets,
+                                        quic_chunk_size,
+                                        q_pool,
                                         abort_c.clone(),
+                                        pause_c.clone(),
                                         peer_stop_c.clone(),
                                         done_tx,
                                         progress_cb,
@@ -672,7 +741,12 @@ async fn handle_iroh_send_connection(
                             };
 
                             let _ = fwd_handle.await;
-                            let elapsed = xfer_started.elapsed().as_secs_f64().max(0.01);
+                            let paused_dur = Duration::from_millis(paused_ms_c.load(Ordering::Relaxed));
+                            let elapsed = xfer_started
+                                .elapsed()
+                                .saturating_sub(paused_dur)
+                                .as_secs_f64()
+                                .max(0.01);
                             *avg_speed_c.lock().unwrap() = (expected_newly_sent as f64) / elapsed;
 
                             if send_res.is_ok() && !*peer_stop_c.borrow() && !abort_c.load(Ordering::Acquire) {
@@ -718,6 +792,7 @@ async fn handle_iroh_send_connection(
         h.abort();
     }
     let _ = stream_abort_tx.send(true);
+    manager.remove_peer_pause(&peer_id).await;
     sink.emit(
         "freesend://send-event",
         serde_json::json!({
@@ -848,6 +923,10 @@ pub(crate) async fn run_iroh_receive_with_task(
     let mut quic_send_keepalive: Vec<SendStream> = Vec::new();
     let (recv_stop_tx, recv_stop_rx) = watch::channel(false);
     let recv_abort_flag = Arc::new(AtomicBool::new(false));
+    let mut pause_rx = manager.subscribe_pause();
+    let recv_pause_flag = Arc::new(AtomicBool::new(*pause_rx.borrow_and_update()));
+    let mut pause_started: Option<Instant> = None;
+    let mut paused_duration = Duration::ZERO;
     let mut transfer_started = Instant::now();
     let mut resumed_bytes_total: u64 = 0;
 
@@ -867,6 +946,26 @@ pub(crate) async fn run_iroh_receive_with_task(
                     serde_json::json!({ "kind": "cancelled", "message": "Transfer cancelled" }),
                 );
                 break;
+            }
+            Ok(()) = pause_rx.changed() => {
+                let paused = *pause_rx.borrow_and_update();
+                recv_pause_flag.store(paused, Ordering::Release);
+                if paused {
+                    if pause_started.is_none() {
+                        pause_started = Some(Instant::now());
+                    }
+                } else if let Some(ps) = pause_started.take() {
+                    paused_duration += ps.elapsed();
+                }
+                let ctrl_msg = if paused { br#"{"kind":"pause"}"#.as_slice() } else { br#"{"kind":"resume"}"#.as_slice() };
+                if let Ok(enc) = encrypt_frame(&cipher, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ctrl_msg) {
+                    send_seq += 1;
+                    let _ = write_iroh_frame(&mut ctrl_send, &enc).await;
+                }
+                sink.emit(
+                    "freesend://recv-event",
+                    serde_json::json!({ "kind": "paused", "paused": paused }),
+                );
             }
             res = read_iroh_frame(&mut ctrl_recv, MAX_IROH_FRAME_BYTES) => {
                 let raw = match res {
@@ -967,12 +1066,12 @@ pub(crate) async fn run_iroh_receive_with_task(
                     .map_err(|e| format!("Resume scan panicked: {e}"))??;
                     resumed_bytes_total = resumed;
 
-                    let tcp_candidates = if force_quic_only {
+                    let mut tcp_candidates = if force_quic_only {
                         Vec::new()
                     } else {
                         extract_iroh_peer_tcp_candidates(&conn, &sender_hello.tcp_endpoints)
                     };
-                    let direct_tcp = if tcp_candidates.is_empty() {
+                    let mut direct_tcp = if tcp_candidates.is_empty() {
                         None
                     } else {
                         connect_tcp_v2_streams(
@@ -983,8 +1082,37 @@ pub(crate) async fn run_iroh_receive_with_task(
                         )
                         .await
                     };
+                    if direct_tcp.is_none() && !force_quic_only && !conn.paths().iter().any(|p| p.is_ip()) {
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if conn.paths().iter().any(|p| p.is_ip()) {
+                                let updated = extract_iroh_peer_tcp_candidates(&conn, &sender_hello.tcp_endpoints);
+                                let newly_found: Vec<String> = updated
+                                    .into_iter()
+                                    .filter(|c| !tcp_candidates.contains(c))
+                                    .collect();
+                                if !newly_found.is_empty() {
+                                    tcp_candidates.extend(newly_found.clone());
+                                    direct_tcp = connect_tcp_v2_streams(
+                                        &newly_found,
+                                        derived.tcp_auth_key,
+                                        derived.session_id,
+                                        TCP_V2_STREAMS,
+                                    )
+                                    .await;
+                                }
+                                break;
+                            }
+                        }
+                    }
 
                     transfer_started = Instant::now();
+                    paused_duration = Duration::ZERO;
+                    pause_started = if recv_pause_flag.load(Ordering::Acquire) {
+                        Some(transfer_started)
+                    } else {
+                        None
+                    };
                     let sink_prog = sink.clone();
                     let prog_cb = move |received: u64, total: u64, speed: f64, rel_path: &str| {
                         sink_prog.emit(
@@ -1025,6 +1153,7 @@ pub(crate) async fn run_iroh_receive_with_task(
                             TCP_V2_STREAMS,
                             NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
                             recv_abort_flag.clone(),
+                            recv_pause_flag.clone(),
                             prog_cb,
                         );
                         let tcp_reads: Vec<_> = tcp_pairs.into_iter().map(|(_, s)| s.into_split().0).collect();
@@ -1036,18 +1165,25 @@ pub(crate) async fn run_iroh_receive_with_task(
                         );
                         recv_pipe_opt = Some(pipe);
                     } else {
+                        let is_direct_ip = conn.paths().iter().any(|p| p.is_ip());
+                        let (q_streams, q_chunk) = if is_direct_ip {
+                            (DIRECT_QUIC_DATA_STREAMS, DIRECT_QUIC_CHUNK_SIZE)
+                        } else {
+                            (RELAY_QUIC_DATA_STREAMS, RELAY_QUIC_CHUNK_SIZE)
+                        };
                         let acc_msg = serde_json::json!({
                             "kind": "accept",
                             "offsets": offsets_json,
                             "transport": "quic-multi",
-                            "streams": DEFAULT_QUIC_DATA_STREAMS,
+                            "streams": q_streams,
+                            "chunkSize": q_chunk,
                         });
                         let enc = encrypt_frame(&cipher, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, acc_msg.to_string().as_bytes())?;
                         send_seq += 1;
                         write_iroh_frame(&mut ctrl_send, &enc).await?;
 
-                        let mut quic_recvs = Vec::with_capacity(DEFAULT_QUIC_DATA_STREAMS);
-                        for idx in 0..DEFAULT_QUIC_DATA_STREAMS {
+                        let mut quic_recvs = Vec::with_capacity(q_streams);
+                        for idx in 0..q_streams {
                             let (mut s, r) = conn
                                 .open_bi()
                                 .await
@@ -1066,9 +1202,10 @@ pub(crate) async fn run_iroh_receive_with_task(
                             out_dir.clone(),
                             manifest.clone(),
                             resume_u32,
-                            DEFAULT_QUIC_DATA_STREAMS,
-                            NATIVE_CHUNK_SIZE + HEADER_SIZE + AEAD_TAG_SIZE,
+                            q_streams,
+                            q_chunk + HEADER_SIZE + AEAD_TAG_SIZE,
                             recv_abort_flag.clone(),
+                            recv_pause_flag.clone(),
                             prog_cb,
                         );
                         recv_joins = spawn_framed_receivers(
@@ -1079,6 +1216,20 @@ pub(crate) async fn run_iroh_receive_with_task(
                         );
                         recv_pipe_opt = Some(pipe);
                     }
+                } else if kind == "pause" || kind == "resume" {
+                    let paused = kind == "pause";
+                    recv_pause_flag.store(paused, Ordering::Release);
+                    if paused {
+                        if pause_started.is_none() {
+                            pause_started = Some(Instant::now());
+                        }
+                    } else if let Some(ps) = pause_started.take() {
+                        paused_duration += ps.elapsed();
+                    }
+                    sink.emit(
+                        "freesend://recv-event",
+                        serde_json::json!({ "kind": "paused", "paused": paused }),
+                    );
                 } else if kind == "cancel" {
                     let _ = recv_stop_tx.send(true);
                     if let Some(ref rp) = recv_pipe_opt {
@@ -1126,7 +1277,14 @@ pub(crate) async fn run_iroh_receive_with_task(
                     if let Some(pipe) = recv_pipe_opt.take() {
                         match pipe.finish().await {
                             Ok(received_total) => {
-                                let elapsed = transfer_started.elapsed().as_secs_f64().max(0.01);
+                                if let Some(ps) = pause_started.take() {
+                                    paused_duration += ps.elapsed();
+                                }
+                                let elapsed = transfer_started
+                                    .elapsed()
+                                    .saturating_sub(paused_duration)
+                                    .as_secs_f64()
+                                    .max(0.01);
                                 let avg_speed = (received_total.saturating_sub(resumed_bytes_total) as f64) / elapsed;
                                 let ack_msg = serde_json::json!({ "kind": "transfer-ack" });
                                 let enc = encrypt_frame(&cipher, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
