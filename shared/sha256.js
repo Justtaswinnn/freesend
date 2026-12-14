@@ -29,7 +29,11 @@ export class StreamingSha256 {
   }
 
   update(data) {
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const bytes = data instanceof Uint8Array
+      ? data
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
     let offset = 0;
     this.totalBytes += BigInt(bytes.length);
 

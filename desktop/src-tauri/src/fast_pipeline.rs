@@ -13,11 +13,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::crypto::{
-    decrypt_frame_in_place, seal_frame_in_place, sign_tcp_auth, verify_tcp_auth, SessionCipher,
+    decrypt_frame_in_place_excluding_role, seal_frame_in_place, sign_tcp_auth, verify_tcp_auth,
+    SessionCipher,
 };
 use crate::protocol::{
     AEAD_TAG_SIZE, DISK_IO_BUFFER_BYTES, FRAME_CHUNK, HEADER_SIZE, NATIVE_CHUNK_SIZE,
-    ROLE_DATA_STREAM_BASE,
+    ROLE_DATA_STREAM_BASE, ROLE_RESPONDER,
 };
 use crate::transfer::{sanitize_output_path, LocalFileEntry, ManifestFile};
 use crate::upnp::WanPortInfo;
@@ -222,6 +223,9 @@ pub async fn accept_authenticated_tcp_v2_streams(
     let deadline = tokio::time::Instant::now() + timeout_dur;
 
     while ready.len() < expected_count {
+        if *stop_rx.borrow() {
+            return Err("Transfer cancelled".to_string());
+        }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
             return Err("Timed out waiting for direct TCP streams".to_string());
@@ -492,7 +496,11 @@ impl BufferPool {
 }
 
 /// Fast synchronous `ring` SHA-256 prefix hasher for `.freesend-part` resume offsets.
-pub fn hash_file_prefix_ring_sync(path: &Path, byte_count: u64) -> Result<RingSha256, String> {
+pub fn hash_file_prefix_ring_sync(
+    path: &Path,
+    byte_count: u64,
+    abort_flag: Option<&AtomicBool>,
+) -> Result<RingSha256, String> {
     let mut ctx = RingSha256::new(&SHA256);
     if byte_count == 0 {
         return Ok(ctx);
@@ -502,6 +510,9 @@ pub fn hash_file_prefix_ring_sync(path: &Path, byte_count: u64) -> Result<RingSh
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut remaining = byte_count;
     while remaining > 0 {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err("Transfer aborted".to_string());
+        }
         let to_read = (remaining as usize).min(buf.len());
         let n = file
             .read(&mut buf[..to_read])
@@ -629,7 +640,7 @@ where
             usize,
             Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<SendChunkWork>>>,
             Arc<BufferPool>,
-            Arc<dyn Fn(u64, &str) + Send + Sync>,
+            Arc<dyn Fn(u32, u64, &str) + Send + Sync>,
         ) -> F
         + Send
         + Sync
@@ -642,18 +653,67 @@ where
         .enumerate()
         .map(|(i, f)| offsets.get(&(i as u32)).copied().unwrap_or(0).min(f.size))
         .sum();
+    let remaining_by_file: Arc<Vec<AtomicU64>> = Arc::new(
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let off = offsets.get(&(i as u32)).copied().unwrap_or(0).min(f.size);
+                AtomicU64::new(f.size.saturating_sub(off))
+            })
+            .collect(),
+    );
+    struct PendingFileDones {
+        digests: HashMap<u32, String>,
+        next_to_emit: usize,
+    }
+    let pending_dones = Arc::new(StdMutex::new(PendingFileDones {
+        digests: HashMap::new(),
+        next_to_emit: 0,
+    }));
+    let try_flush_dones: Arc<dyn Fn() + Send + Sync> = Arc::new({
+        let pending_dones = pending_dones.clone();
+        let remaining_by_file = remaining_by_file.clone();
+        let file_done_tx = file_done_tx;
+        move || {
+            let mut p = pending_dones.lock().unwrap();
+            while p.next_to_emit < remaining_by_file.len() {
+                if remaining_by_file[p.next_to_emit].load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                let idx = p.next_to_emit as u32;
+                let Some(sha256) = p.digests.remove(&idx) else {
+                    break;
+                };
+                let _ = file_done_tx.send(FileDoneDigest {
+                    file_index: idx,
+                    sha256,
+                });
+                p.next_to_emit += 1;
+            }
+        }
+    });
+
     let sent_counter = Arc::new(AtomicU64::new(resumed_bytes));
     let speed_tracker = Arc::new(StdMutex::new(SpeedTracker::new()));
     let was_paused = Arc::new(AtomicBool::new(false));
     let progress_cb = Arc::new(progress_cb);
 
-    let on_chunk_sent: Arc<dyn Fn(u64, &str) + Send + Sync> = {
+    let on_chunk_sent: Arc<dyn Fn(u32, u64, &str) + Send + Sync> = {
         let sent_c = sent_counter.clone();
         let tracker_c = speed_tracker.clone();
         let pause_c = pause_flag.clone();
         let was_p_c = was_paused.clone();
         let cb = progress_cb.clone();
-        Arc::new(move |bytes: u64, rel_path: &str| {
+        let rem_c = remaining_by_file.clone();
+        let flush_c = try_flush_dones.clone();
+        Arc::new(move |file_index: u32, bytes: u64, rel_path: &str| {
+            if let Some(rem) = rem_c.get(file_index as usize) {
+                let prev = rem.fetch_sub(bytes, Ordering::AcqRel);
+                if prev <= bytes {
+                    flush_c();
+                }
+            }
             let total_sent = sent_c.fetch_add(bytes, Ordering::Relaxed) + bytes;
             if pause_c.load(Ordering::Acquire) {
                 was_p_c.store(true, Ordering::Release);
@@ -677,10 +737,10 @@ where
     let (work_tx, work_rx) = mpsc::unbounded_channel::<SendChunkWork>();
     let shared_work_rx = Arc::new(tokio::sync::Mutex::new(work_rx));
 
-    let mut worker_handles = Vec::with_capacity(num_workers);
+    let mut worker_set = tokio::task::JoinSet::new();
     for wid in 0..num_workers {
         let fut = worker_fn(wid, shared_work_rx.clone(), pool.clone(), on_chunk_sent.clone());
-        worker_handles.push(tokio::spawn(fut));
+        worker_set.spawn(fut);
     }
 
     let files_owned = files.to_vec();
@@ -698,8 +758,12 @@ where
             let resume_off = offsets_owned.get(&file_index).copied().unwrap_or(0).min(f.size);
             let path = Path::new(&f.full_path);
 
-            let prefix_hasher = hash_file_prefix_ring_sync(path, resume_off)?;
-            if idx == 0 {
+            let prefix_hasher = match hash_file_prefix_ring_sync(path, resume_off, Some(&abort_reader)) {
+                Ok(h) => h,
+                Err(_) if abort_reader.load(Ordering::Acquire) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if idx == 0 || resume_off > 0 {
                 tracker_reader.lock().unwrap().reset_window();
             }
             if r2h_tx
@@ -740,7 +804,10 @@ where
                     }
                     if filled == 0 {
                         pool_reader.give(buf);
-                        break;
+                        return Err(format!(
+                            "Unexpected EOF reading {} at offset {offset}/{}",
+                            f.full_path, f.size
+                        ));
                     }
                     let chunk_off = offset;
                     offset += filled as u64;
@@ -770,6 +837,8 @@ where
     });
 
     let abort_hasher = abort_flag.clone();
+    let pending_for_hasher = pending_dones.clone();
+    let flush_for_hasher = try_flush_dones.clone();
     let hasher_handle = std::thread::spawn(move || {
         let mut cur_hasher: Option<RingSha256> = None;
         while let Ok(msg) = r2h_rx.recv() {
@@ -806,55 +875,82 @@ where
                 ReaderToHasherMsg::FileEof { file_index } => {
                     let h = cur_hasher.take().unwrap_or_else(|| RingSha256::new(&SHA256));
                     let sha256 = hex::encode(h.finish().as_ref());
-                    let _ = file_done_tx.send(FileDoneDigest { file_index, sha256 });
+                    pending_for_hasher
+                        .lock()
+                        .unwrap()
+                        .digests
+                        .insert(file_index, sha256);
+                    flush_for_hasher();
                 }
             }
         }
     });
 
-    let reader_res = if *stop_rx.borrow() {
+    drop(on_chunk_sent);
+    drop(try_flush_dones);
+
+    let mut reader_join = tokio::task::spawn_blocking(move || {
+        let r = reader_handle.join().map_err(|_| "Reader thread panicked".to_string())?;
+        let _ = hasher_handle.join();
+        r
+    });
+    let mut reader_done = false;
+    let mut reader_res: Result<(), String> = Ok(());
+    let mut worker_err: Option<String> = None;
+
+    if *stop_rx.borrow() {
         abort_flag.store(true, Ordering::Release);
         pool.wake_all();
-        Ok(())
+        worker_set.abort_all();
     } else {
-        tokio::select! {
-            _ = stop_rx.changed() => {
-                abort_flag.store(true, Ordering::Release);
-                pool.wake_all();
-                Ok(())
+        while !worker_set.is_empty() || !reader_done {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    abort_flag.store(true, Ordering::Release);
+                    pool.wake_all();
+                    worker_set.abort_all();
+                    break;
+                }
+                res = &mut reader_join, if !reader_done => {
+                    reader_done = true;
+                    reader_res = match res {
+                        Ok(r) => r,
+                        Err(e) => Err(format!("Reader join error: {e}")),
+                    };
+                    if reader_res.is_err() {
+                        abort_flag.store(true, Ordering::Release);
+                        pool.wake_all();
+                    }
+                }
+                Some(wres) = worker_set.join_next(), if !worker_set.is_empty() => {
+                    match wres {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if worker_err.is_none() && !abort_flag.load(Ordering::Acquire) {
+                                worker_err = Some(e);
+                            }
+                            abort_flag.store(true, Ordering::Release);
+                            pool.wake_all();
+                        }
+                        Err(e) => {
+                            if worker_err.is_none() && !abort_flag.load(Ordering::Acquire) {
+                                worker_err = Some(format!("Worker panicked: {e}"));
+                            }
+                            abort_flag.store(true, Ordering::Release);
+                            pool.wake_all();
+                        }
+                    }
+                }
             }
-            res = tokio::task::spawn_blocking(move || {
-                let r = reader_handle.join().map_err(|_| "Reader thread panicked".to_string())?;
-                let _ = hasher_handle.join();
-                r
-            }) => {
-                res.map_err(|e| format!("Reader join error: {e}"))?
-            }
-        }
-    };
-
-    for h in worker_handles {
-        let mut h = h;
-        let joined = tokio::select! {
-            _ = stop_rx.changed() => {
-                abort_flag.store(true, Ordering::Release);
-                pool.wake_all();
-                h.abort();
-                continue;
-            }
-            res = &mut h => res,
-        };
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if !abort_flag.load(Ordering::Acquire) => return Err(e),
-            Ok(Err(_)) => {}
-            Err(e) if !abort_flag.load(Ordering::Acquire) => {
-                return Err(format!("Worker panicked: {e}"));
-            }
-            Err(_) => {}
         }
     }
 
+    if !reader_done {
+        let _ = reader_join.await;
+    }
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
     reader_res
 }
 
@@ -1119,7 +1215,11 @@ impl ReceivePipelineHandle {
                 *cur_opened = false;
                 if meta.size > 0 {
                     let h = if resume_off > 0 {
-                        let ctx = hash_file_prefix_ring_sync(&part_path, resume_off)?;
+                        let ctx = hash_file_prefix_ring_sync(
+                            &part_path,
+                            resume_off,
+                            Some(&abort_reasm),
+                        )?;
                         writer_tx
                             .send(WriterCmd::OpenAppend {
                                 part_path: part_path.clone(),
@@ -1442,12 +1542,13 @@ where
                         pool.give(item.buf);
                         break;
                     }
+                    let fidx = item.file_index;
                     let (start, total) = seal_frame_in_place(
                         &cipher_c,
                         FRAME_CHUNK,
                         sender_role,
                         seq,
-                        item.file_index,
+                        fidx,
                         item.offset,
                         &mut item.buf,
                         PAYLOAD_PREFIX_LEN,
@@ -1461,7 +1562,7 @@ where
                     let len = item.len as u64;
                     pool.give(item.buf);
                     write_res.map_err(|e| format!("Stream write failed: {e}"))?;
-                    on_sent(len, &rel);
+                    on_sent(fidx, len, &rel);
                 }
                 let _ = AsyncWriteExt::write_all(&mut stream, &0u32.to_be_bytes()).await;
                 fin_fn(stream).await;
@@ -1491,6 +1592,9 @@ where
         joins.push(tokio::spawn(async move {
             let mut last_seq_by_role: HashMap<u32, u64> = HashMap::new();
             loop {
+                if *stop_c.borrow() {
+                    break;
+                }
                 let mut len_buf = [0u8; 4];
                 tokio::select! {
                     _ = stop_c.changed() => break,
@@ -1523,10 +1627,11 @@ where
                         }
                     }
                 }
-                let dec = match decrypt_frame_in_place(
+                let dec = match decrypt_frame_in_place_excluding_role(
                     &cipher_c,
                     &mut buf[..frame_len],
                     Some(&mut last_seq_by_role),
+                    Some(ROLE_RESPONDER),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1727,5 +1832,55 @@ mod tests {
         });
         wait_if_paused_async(&pause, &abort).await;
         assert!(!pause.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_pipelined_send_does_not_deadlock_when_worker_errors() {
+        let unique = format!(
+            "freesend_worker_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("big.bin");
+        std::fs::write(&file_path, vec![0xABu8; 4 * 1024 * 1024]).unwrap();
+
+        let files = vec![LocalFileEntry {
+            full_path: file_path.to_string_lossy().to_string(),
+            name: "big.bin".to_string(),
+            relative_path: "big.bin".to_string(),
+            size: 4 * 1024 * 1024,
+        }];
+        let abort = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, _done_rx) = mpsc::unbounded_channel();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_pipelined_send(
+                &files,
+                HashMap::new(),
+                256 * 1024,
+                2,
+                PAYLOAD_PREFIX_LEN,
+                2, // small pool smaller than file chunks so reader would block if pool isn't woken
+                abort,
+                pause,
+                stop_rx,
+                done_tx,
+                |_, _, _, _| {},
+                |_, _, _, _| async { Err("simulated transport failure".to_string()) },
+            ),
+        )
+        .await;
+
+        let _ = std::fs::remove_dir_all(&root);
+        let inner = res.expect("run_pipelined_send timed out / deadlocked on worker failure");
+        assert!(inner.is_err());
     }
 }

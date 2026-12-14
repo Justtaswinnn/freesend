@@ -84,7 +84,7 @@ jobs:
           node desktop/prepare-dist.mjs
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Build and publish GitHub Release
+      - name: Build GitHub Draft Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -100,14 +100,15 @@ jobs:
             ### Auto-Update & Downloads
             - Existing desktop installs automatically detect and apply this update via SHA-256 verified release manifest (`update-manifest.json`).
             - **Windows Installer (`.exe` / `.msi`)** or standalone **`freesend-desktop-windows-x64.exe`** below.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
 
-      - name: Generate SHA-256 update manifest and attach portable executable
+      - name: Generate SHA-256 update manifest, attach portable executable, and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = "${{ steps.ver.outputs.version }}"
           $tag = "${{ steps.ver.outputs.tag }}"
           $staging = Join-Path $env:RUNNER_TEMP "freesend-release-assets"
@@ -130,6 +131,17 @@ jobs:
             }
           }
 
+          $msiSrc = Get-ChildItem "desktop/src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $msiObj = $null
+          if ($msiSrc) {
+            $msiHash = (Get-FileHash $msiSrc.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $msiObj = @{
+              name = $msiSrc.Name
+              sha256 = $msiHash
+              size = $msiSrc.Length
+            }
+          }
+
           $manifest = @{
             version = $version
             tag = $tag
@@ -141,6 +153,7 @@ jobs:
                 size = $exeSize
               }
               setup = $setupObj
+              msi = $msiObj
             }
           }
 
@@ -149,3 +162,10 @@ jobs:
           [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
           gh release upload "$tag" "$exeOut" "$manifestPath" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed uploading release assets" }
+          if ($version -match '-') {
+            gh release edit "$tag" --draft=false --prerelease
+          } else {
+            gh release edit "$tag" --draft=false --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed publishing release $tag" }

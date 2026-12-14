@@ -80,6 +80,7 @@ struct UpdateManifest {
 struct UpdateManifestAssets {
     exe: Option<ManifestAssetEntry>,
     setup: Option<ManifestAssetEntry>,
+    msi: Option<ManifestAssetEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -601,12 +602,14 @@ async fn https_download_to_temp_and_hash(
             let mut last_emit = Instant::now();
 
             if head.chunked {
-                // Buffer into memory per chunk and flush to disk sequentially
                 let mut buf = std::mem::take(&mut leftover);
                 loop {
                     let line_end = loop {
                         if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
                             break pos;
+                        }
+                        if buf.len() > 16 * 1024 {
+                            return Err("Malformed chunk size header in download".to_string());
                         }
                         let mut tmp = [0u8; 8192];
                         let n = tls
@@ -623,6 +626,12 @@ async fn https_download_to_temp_and_hash(
                     let hex_len = size_line.split(';').next().unwrap_or("").trim();
                     let chunk_len = usize::from_str_radix(hex_len, 16)
                         .map_err(|_| format!("Invalid chunk length: {hex_len}"))?;
+                    let after_chunk = downloaded
+                        .checked_add(chunk_len as u64)
+                        .ok_or_else(|| "Download chunk size overflow".to_string())?;
+                    if after_chunk > MAX_BINARY_BYTES || after_chunk > expected_size {
+                        return Err("Downloaded asset exceeded expected size limit".to_string());
+                    }
                     buf.drain(..line_end + 2);
                     if chunk_len == 0 {
                         break;
@@ -638,6 +647,9 @@ async fn https_download_to_temp_and_hash(
                             return Err("Truncated chunked download".to_string());
                         }
                         buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if &buf[chunk_len..chunk_len + 2] != b"\r\n" {
+                        return Err("Missing CRLF terminator after download chunk".to_string());
                     }
                     record_and_write_chunk(
                         &app,
@@ -723,9 +735,20 @@ async fn select_verified_asset(
     release: &GitHubRelease,
     remote_version: &str,
 ) -> Result<SelectedReleaseAsset, String> {
-    let exe_writable = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(is_dir_writable))
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_writable = exe_dir.as_deref().map(is_dir_writable).unwrap_or(false);
+    let is_nsis_install = exe_dir
+        .as_deref()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("uninstall.exe")
+            })
+        })
         .unwrap_or(false);
 
     let manifest = match release
@@ -794,12 +817,12 @@ async fn select_verified_asset(
         Err("Release asset has no cryptographic SHA-256 digest (cannot verify safely)".to_string())
     };
 
-    if exe_writable {
-        if let Some(sel) = try_pick(
+    if exe_writable && !is_nsis_install {
+        if let Ok(Some(sel)) = try_pick(
             UpdateInstallMode::ReplaceExecutable,
             manifest.as_ref().and_then(|m| m.assets.exe.as_ref()),
             &|a| a.name == "freesend-desktop-windows-x64.exe",
-        )? {
+        ) {
             return Ok(sel);
         }
     }
@@ -808,6 +831,14 @@ async fn select_verified_asset(
         UpdateInstallMode::RunSetupInstaller,
         manifest.as_ref().and_then(|m| m.assets.setup.as_ref()),
         &|a| a.name.ends_with("-setup.exe") && a.name.starts_with("FreeSend"),
+    )? {
+        return Ok(sel);
+    }
+
+    if let Some(sel) = try_pick(
+        UpdateInstallMode::RunSetupInstaller,
+        manifest.as_ref().and_then(|m| m.assets.msi.as_ref()),
+        &|a| a.name.ends_with(".msi") && a.name.starts_with("FreeSend"),
     )? {
         return Ok(sel);
     }
@@ -944,17 +975,23 @@ pub async fn download_and_install_update(
         return Err("Security check failed: downloaded binary SHA-256 does not match manifest.".to_string());
     }
 
-    // Verify PE Windows executable signature ("MZ")
-    let mut header_check = [0u8; 2];
+    // Verify PE Windows executable signature ("MZ") or MSI OLE compound signature
+    let mut header_check = [0u8; 8];
     {
         let mut f = File::open(&temp_file)
             .await
             .map_err(|e| format!("Failed opening verified update file: {e}"))?;
         f.read_exact(&mut header_check)
             .await
-            .map_err(|e| format!("Failed reading PE header: {e}"))?;
+            .map_err(|e| format!("Failed reading update file header: {e}"))?;
     }
-    if &header_check != b"MZ" {
+    let is_msi = selected.asset.name.ends_with(".msi");
+    if is_msi {
+        if &header_check != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" {
+            let _ = fs::remove_file(&temp_file).await;
+            return Err("Downloaded file is not a valid Windows MSI package.".to_string());
+        }
+    } else if &header_check[0..2] != b"MZ" {
         let _ = fs::remove_file(&temp_file).await;
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
@@ -975,6 +1012,7 @@ pub async fn download_and_install_update(
             let current_exe =
                 std::env::current_exe().map_err(|e| format!("Cannot resolve current exe: {e}"))?;
             std::process::Command::new(&current_exe)
+                .env("FREESEND_RELAUNCH_DELAY_MS", "450")
                 .spawn()
                 .map_err(|e| format!("Updated binary installed, failed to relaunch: {e}"))?;
             app.exit(0);
@@ -983,18 +1021,35 @@ pub async fn download_and_install_update(
         UpdateInstallMode::RunSetupInstaller => {
             let mut rand_bytes = [0u8; 6];
             rand::thread_rng().fill_bytes(&mut rand_bytes);
-            let setup_exe = std::env::temp_dir().join(format!(
-                "FreeSend-{}-setup-{}.exe",
-                latest_version,
-                hex::encode(rand_bytes)
-            ));
-            fs::rename(&temp_file, &setup_exe).await.map_err(|e| {
-                let _ = std::fs::remove_file(&temp_file);
-                format!("Failed preparing verified installer: {e}")
-            })?;
-            std::process::Command::new(&setup_exe)
-                .spawn()
-                .map_err(|e| format!("Failed to launch verified installer: {e}"))?;
+            if is_msi {
+                let setup_msi = std::env::temp_dir().join(format!(
+                    "FreeSend-{}-setup-{}.msi",
+                    latest_version,
+                    hex::encode(rand_bytes)
+                ));
+                fs::rename(&temp_file, &setup_msi).await.map_err(|e| {
+                    let _ = std::fs::remove_file(&temp_file);
+                    format!("Failed preparing verified MSI installer: {e}")
+                })?;
+                std::process::Command::new("msiexec")
+                    .arg("/i")
+                    .arg(&setup_msi)
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch verified MSI installer: {e}"))?;
+            } else {
+                let setup_exe = std::env::temp_dir().join(format!(
+                    "FreeSend-{}-setup-{}.exe",
+                    latest_version,
+                    hex::encode(rand_bytes)
+                ));
+                fs::rename(&temp_file, &setup_exe).await.map_err(|e| {
+                    let _ = std::fs::remove_file(&temp_file);
+                    format!("Failed preparing verified installer: {e}")
+                })?;
+                std::process::Command::new(&setup_exe)
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch verified installer: {e}"))?;
+            }
             app.exit(0);
             Ok(())
         }

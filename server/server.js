@@ -74,7 +74,8 @@ function resolveStaticFile(urlPath) {
   const hasDotSegment = cleanUrl.split('/').some((seg) => seg.startsWith('.'));
   if (hasDotSegment) return null;
 
-  if (cleanUrl.startsWith('/shared/')) {
+  if (cleanUrl === '/shared' || cleanUrl.startsWith('/shared/')) {
+    if (cleanUrl === '/shared' || cleanUrl === '/shared/') return null;
     const rel = cleanUrl.slice('/shared/'.length);
     const full = path.resolve(SHARED_DIR, rel);
     if (!full.startsWith(SHARED_DIR + path.sep)) return null;
@@ -104,7 +105,11 @@ function getClientIp(req, trustProxy) {
   if (trustProxy) {
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) {
-      return xff.split(',')[0].trim();
+      const parts = xff
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
     }
   }
   return req.socket.remoteAddress || 'unknown';
@@ -134,7 +139,8 @@ export function createFreeSendServer({
     const prev = joinTimestampsByIp.get(ip) || [];
     const recent = prev.filter((ts) => ts > windowStart);
     if (recent.length >= maxJoinsPerMinute) {
-      joinTimestampsByIp.set(ip, recent);
+      if (recent.length > 0) joinTimestampsByIp.set(ip, recent);
+      else joinTimestampsByIp.delete(ip);
       return false;
     }
     recent.push(now);
@@ -175,7 +181,8 @@ export function createFreeSendServer({
 
     fs.readFile(fullPath, (err, data) => {
       if (err) {
-        if (err.code === 'ENOENT' && !path.extname(fullPath)) {
+        const notFound = err.code === 'ENOENT' || err.code === 'EISDIR';
+        if (notFound && !path.extname(fullPath) && urlPath !== '/shared' && !urlPath.startsWith('/shared/')) {
           fs.readFile(path.join(WEB_DIR, 'index.html'), (err2, html) => {
             if (err2) {
               res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
@@ -191,11 +198,11 @@ export function createFreeSendServer({
           });
           return;
         }
-        res.writeHead(err.code === 'ENOENT' ? 404 : 500, {
+        res.writeHead(notFound ? 404 : 500, {
           ...SECURITY_HEADERS,
           'Content-Type': 'text/plain; charset=utf-8',
         });
-        res.end(err.code === 'ENOENT' ? 'Not found' : 'Internal server error');
+        res.end(notFound ? 'Not found' : 'Internal server error');
         return;
       }
       const ext = path.extname(fullPath).toLowerCase();
@@ -274,8 +281,11 @@ export function createFreeSendServer({
       totalRelayedBytes += packet.length;
       const ok = sendWsFrame(peer, 0x02, packet);
       if (!ok && !client.socket.destroyed) {
-        client.pausedForDrain = true;
-        client.socket.pause();
+        if (!client.pausedForDrain) {
+          client.pausedForDrain = true;
+          client.socket.pause();
+        }
+        client.waitingPeers.add(peer);
         peer.waitingSenders.add(client);
       }
     };
@@ -319,10 +329,12 @@ export function createFreeSendServer({
         return;
       }
 
-      leaveRoom(client);
-
       const safeInfo = sanitizeClientInfo(msg.clientInfo);
       const isSender = safeInfo.role === 'sender';
+      const requestedMax = isSender && msg.multiRecipient
+        ? Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50)
+        : 2;
+
       let room = rooms.get(cleanRoom);
       if (!room) {
         const currentIpRooms = roomCountByIp.get(client.ip) || 0;
@@ -330,9 +342,27 @@ export function createFreeSendServer({
           sendJson(client, { type: 'error', message: 'Too many active rooms from your IP' });
           return;
         }
-        const requestedMax = isSender && msg.multiRecipient
-          ? Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50)
-          : 2;
+      } else {
+        const effectiveLimit = isSender || room.senderLocked ? room.maxPeers : Math.max(1, room.maxPeers - 1);
+        let othersCount = 0;
+        for (const id of room.peers.keys()) {
+          if (id !== client.peerId) othersCount++;
+        }
+        if (othersCount >= effectiveLimit) {
+          sendJson(client, { type: 'room-full', roomId: cleanRoom, maxPeers: room.maxPeers });
+          return;
+        }
+      }
+
+      leaveRoom(client);
+
+      room = rooms.get(cleanRoom);
+      if (!room) {
+        const currentIpRooms = roomCountByIp.get(client.ip) || 0;
+        if (currentIpRooms >= maxRoomsPerIp) {
+          sendJson(client, { type: 'error', message: 'Too many active rooms from your IP' });
+          return;
+        }
         room = {
           peers: new Map(),
           maxPeers: requestedMax,
@@ -346,12 +376,12 @@ export function createFreeSendServer({
         // Lock room capacity once the sender joins (handles multi-recipient when a receiver joined slightly earlier)
         room.senderLocked = true;
         if (msg.multiRecipient) {
-          const requestedMax = Math.min(Math.max(Number(msg.maxPeers) || 25, 2), 50);
           room.maxPeers = Math.max(room.maxPeers, requestedMax);
         }
       }
 
-      if (room.peers.size >= room.maxPeers) {
+      const effectiveLimit = isSender || room.senderLocked ? room.maxPeers : Math.max(1, room.maxPeers - 1);
+      if (room.peers.size >= effectiveLimit) {
         sendJson(client, { type: 'room-full', roomId: cleanRoom, maxPeers: room.maxPeers });
         return;
       }
@@ -424,18 +454,27 @@ export function createFreeSendServer({
 
     leaveRoom(client);
     for (const sender of client.waitingSenders) {
-      if (!sender.closed && !sender.socket.destroyed) {
+      sender.waitingPeers.delete(client);
+      if (sender.waitingPeers.size === 0 && sender.pausedForDrain && !sender.closed && !sender.socket.destroyed) {
         sender.pausedForDrain = false;
         sender.socket.resume();
       }
     }
     client.waitingSenders.clear();
+    for (const peer of client.waitingPeers) {
+      peer.waitingSenders.delete(client);
+    }
+    client.waitingPeers.clear();
     if (!client.socket.destroyed) {
       try {
         client.socket.end(buildWsHeader(0x08, 0));
       } catch {
         client.socket.destroy();
       }
+      const sock = client.socket;
+      setTimeout(() => {
+        if (!sock.destroyed) sock.destroy();
+      }, 2000).unref();
     }
   }
 
@@ -490,6 +529,7 @@ export function createFreeSendServer({
       closed: false,
       pausedForDrain: false,
       waitingSenders: new Set(),
+      waitingPeers: new Set(),
       rxChunks: [],
       rxOffset: 0,
       rxBytes: 0,
@@ -504,7 +544,8 @@ export function createFreeSendServer({
 
     socket.on('drain', () => {
       for (const sender of client.waitingSenders) {
-        if (!sender.closed && !sender.socket.destroyed && sender.pausedForDrain) {
+        sender.waitingPeers.delete(client);
+        if (sender.waitingPeers.size === 0 && sender.pausedForDrain && !sender.closed && !sender.socket.destroyed) {
           sender.pausedForDrain = false;
           sender.socket.resume();
         }
@@ -620,6 +661,7 @@ export function createFreeSendServer({
           return;
         }
         if (opcode === 0x09) {
+          client.lastPong = Date.now();
           sendWsFrame(client, 0x0a, payload);
           continue;
         }
@@ -627,6 +669,7 @@ export function createFreeSendServer({
           client.lastPong = Date.now();
           continue;
         }
+        client.lastPong = Date.now();
 
         if (opcode === 0x00) {
           if (client.fragOpcode === null) continue;
@@ -664,11 +707,17 @@ export function createFreeSendServer({
   const heartbeat = setInterval(() => {
     const now = Date.now();
     for (const client of clients) {
-      if (client.closed || client.socket.destroyed) {
+      if (client.closed || client.socket.destroyed || now - client.lastPong > 75_000) {
         closeClient(client);
         continue;
       }
       sendWsFrame(client, 0x09, Buffer.alloc(0));
+    }
+    const windowStart = now - 60_000;
+    for (const [ip, timestamps] of joinTimestampsByIp.entries()) {
+      const recent = timestamps.filter((ts) => ts > windowStart);
+      if (recent.length === 0) joinTimestampsByIp.delete(ip);
+      else if (recent.length !== timestamps.length) joinTimestampsByIp.set(ip, recent);
     }
     for (const [roomId, room] of rooms.entries()) {
       if (now - room.lastActivity > idleRoomTtlMs) {

@@ -28,6 +28,7 @@ self.addEventListener('message', (event) => {
         if (!msg) return;
         if (msg.type === 'chunk') {
           controller.enqueue(new Uint8Array(msg.buffer));
+          port.postMessage({ type: 'ack' });
         } else if (msg.type === 'end') {
           controller.close();
           activeDownloads.delete(id);
@@ -65,8 +66,6 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(new Response('Download stream expired or not found', { status: 404 }));
     return;
   }
-  activeDownloads.delete(id);
-
   const safeName = entry.filename.replace(/["\\\r\n]/g, '_');
   const headers = new Headers({
     'Content-Type': entry.mimeType,
@@ -75,6 +74,15 @@ self.addEventListener('fetch', (event) => {
   });
   if (entry.size !== null && entry.size >= 0) {
     headers.set('Content-Length', String(entry.size));
+  }
+
+  if (event.request.method === 'HEAD') {
+    event.respondWith(new Response(null, { status: 200, headers }));
+    return;
+  }
+  if (entry.stream.locked) {
+    event.respondWith(new Response('Download stream already consumed', { status: 410 }));
+    return;
   }
 
   event.respondWith(new Response(entry.stream, { status: 200, headers }));

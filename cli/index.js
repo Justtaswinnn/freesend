@@ -40,22 +40,22 @@ Usage:
 function parseFlags(argv) {
   const positional = [];
   const flags = {};
+  const boolFlags = new Set(['--relay', '--no-qr', '--multi', '--no-resume', '-y', '--yes', '-h', '--help']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (
-      arg === '--relay' ||
-      arg === '--no-qr' ||
-      arg === '--multi' ||
-      arg === '--no-resume' ||
-      arg === '-y' ||
-      arg === '--yes' ||
-      arg === '-h' ||
-      arg === '--help'
-    ) {
+    if (boolFlags.has(arg)) {
       flags[arg] = true;
     } else if (arg.startsWith('--')) {
-      const key = arg.slice(2);
-      flags[key] = argv[++i];
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        if (i + 1 >= argv.length) {
+          throw new Error(`Missing value for flag --${key}`);
+        }
+        flags[key] = argv[++i];
+      }
     } else {
       positional.push(arg);
     }
@@ -125,7 +125,7 @@ async function main() {
     await receiveCommand({
       codeOrUrl: target,
       outDir: flags.out || './downloads',
-      serverUrl: flags.server || process.env.FREESEND_SERVER || 'ws://127.0.0.1:3000/ws',
+      serverUrl: flags.server || process.env.FREESEND_SERVER || null,
       forceRelay: Boolean(flags['--relay']),
       resume: !flags['--no-resume'],
       autoAccept: Boolean(flags['-y'] || flags['--yes']),

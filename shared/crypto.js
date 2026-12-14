@@ -11,10 +11,18 @@ import {
   bytesToHex,
 } from './protocol.js';
 
-const subtle = globalThis.crypto.subtle;
 const textEncoder = new TextEncoder();
 
+function getSubtle() {
+  const s = globalThis.crypto?.subtle;
+  if (!s) {
+    throw new Error('End-to-end encryption requires HTTPS, localhost, or the FreeSend Desktop app.');
+  }
+  return s;
+}
+
 export async function createEphemeralKeyPair() {
+  const subtle = getSubtle();
   const keyPair = await subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
     true,
@@ -34,10 +42,13 @@ export async function deriveSessionKey({
   joinCode,
   extractable = false,
 }) {
+  const subtle = getSubtle();
   const normalizedCode = normalizeJoinCode(joinCode);
   if (!normalizedCode) throw new Error('Join code required for key derivation');
 
-  const remoteSpki = base64ToArrayBuffer(remotePublicKeyBase64);
+  const localCleanB64 = String(localPublicKeyBase64 || '').trim();
+  const remoteCleanB64 = String(remotePublicKeyBase64 || '').trim();
+  const remoteSpki = base64ToArrayBuffer(remoteCleanB64);
   const remotePubKey = await subtle.importKey(
     'spki',
     remoteSpki,
@@ -52,7 +63,7 @@ export async function deriveSessionKey({
     256
   );
 
-  const keysOrdered = [localPublicKeyBase64, remotePublicKeyBase64].sort().join('|');
+  const keysOrdered = [localCleanB64, remoteCleanB64].sort().join('|');
   const pskSaltInput = textEncoder.encode(`freesend-unlimited-psk:${normalizedCode}`);
   const pskSalt = await subtle.digest('SHA-256', pskSaltInput);
 
@@ -107,6 +118,7 @@ export async function encryptFrame({
   metaB = 0,
   plaintext,
 }) {
+  const subtle = getSubtle();
   const header = buildFrameHeader({ frameType, senderRole, seq, metaA, metaB });
   const iv = buildIv(senderRole, seq);
   const cipherBuffer = await subtle.encrypt(
@@ -126,8 +138,21 @@ export async function encryptFrame({
   return out;
 }
 
-export async function decryptFrame({ aesKey, frame, lastSeqByRole }) {
+export async function decryptFrame({
+  aesKey,
+  frame,
+  lastSeqByRole,
+  expectedSenderRole = null,
+  excludeSenderRole = null,
+}) {
+  const subtle = getSubtle();
   const parsed = parseFrameHeader(frame);
+  if (expectedSenderRole !== null && parsed.senderRole !== expectedSenderRole) {
+    throw new Error(`Unexpected frame sender role (${parsed.senderRole})`);
+  }
+  if (excludeSenderRole !== null && parsed.senderRole === excludeSenderRole) {
+    throw new Error(`Rejected reflected frame from local role (${parsed.senderRole})`);
+  }
   if (lastSeqByRole) {
     const prev = lastSeqByRole.get(parsed.senderRole) ?? 0n;
     if (parsed.seq <= prev) {

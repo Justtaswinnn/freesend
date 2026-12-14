@@ -59,16 +59,23 @@ export function formatJoinCode(code) {
 export function normalizeJoinCode(input) {
   if (!input || typeof input !== 'string') return '';
   let value = input.trim();
-  if (value.includes('://') || value.includes('code=') || value.includes('join=')) {
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
+  if (hasScheme || /(?:^|[?&#])(code|join)=/i.test(value)) {
     try {
-      const url = new URL(value.startsWith('http') ? value : `https://freesend.local/${value.replace(/^\/+/, '')}`);
+      const normalizedInput = hasScheme
+        ? value
+        : value.startsWith('?') || value.startsWith('#')
+          ? `https://freesend.local/${value}`
+          : `https://freesend.local/?${value.replace(/^\/+/, '')}`;
+      const url = new URL(normalizedInput);
       const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
       const fromHash = hashParams.get('code') || hashParams.get('join');
       const fromQuery = url.searchParams.get('code') || url.searchParams.get('join');
       if (fromHash) value = fromHash;
       else if (fromQuery) value = fromQuery;
+      else return '';
     } catch {
-      // Fallback to raw string cleanup
+      return '';
     }
   }
   return value.replace(/[\s-]+/g, '').toUpperCase();
@@ -83,8 +90,12 @@ export function normalizeJoinCode(input) {
 export async function deriveRoomId(rawCode) {
   const normalized = normalizeJoinCode(rawCode);
   if (!normalized) throw new Error('Join code cannot be empty');
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('End-to-end encryption requires HTTPS, localhost, or the FreeSend Desktop app.');
+  }
   const data = textEncoder.encode(`freesend-unlimited-room-v1:${normalized}`);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
+  const digest = await subtle.digest('SHA-256', data);
   return bytesToHex(new Uint8Array(digest));
 }
 

@@ -13,7 +13,7 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use walkdir::WalkDir;
 
 use crate::crypto::{
-    create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame,
+    create_ephemeral_keypair, decrypt_frame_excluding_role, derive_session_key, encrypt_frame,
     seal_frame_in_place, EphemeralIdentity, SessionCipher,
 };
 use crate::fast_pipeline::{
@@ -37,6 +37,13 @@ pub struct LocalFileEntry {
     pub name: String,
     pub relative_path: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSendItem {
+    pub full_path: String,
+    pub relative_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -309,6 +316,55 @@ pub fn collect_local_files(paths: &[String]) -> Result<Vec<LocalFileEntry>, Stri
     Ok(out)
 }
 
+fn parse_safe_rel_segments(raw: &str) -> Vec<String> {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| {
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && !seg.chars().any(|c| c.is_control())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn collect_local_items(items: &[DesktopSendItem]) -> Result<Vec<LocalFileEntry>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let path = Path::new(&item.full_path);
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("Cannot read {}: {e}", item.full_path))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let full_path = display_path_string(path);
+        if !seen.insert(path_dedup_key(&full_path)) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "file.bin".to_string());
+        let segments = parse_safe_rel_segments(&item.relative_path);
+        let relative_path = if segments.is_empty() {
+            name.clone()
+        } else {
+            segments.join("/")
+        };
+        out.push(LocalFileEntry {
+            full_path,
+            name,
+            relative_path,
+            size: meta.len(),
+        });
+    }
+    Ok(out)
+}
+
 fn is_win_reserved(seg: &str) -> bool {
     let lower = seg.to_ascii_lowercase();
     let stem = lower.split('.').next().unwrap_or("");
@@ -322,11 +378,10 @@ fn is_win_reserved(seg: &str) -> bool {
 
 pub(crate) fn sanitize_output_path(out_dir: &Path, relative_path: &str) -> Result<PathBuf, String> {
     let mut rel = PathBuf::new();
-    for raw_seg in relative_path.replace('\\', "/").split('/') {
-        let cleaned: String = raw_seg
-            .trim()
+    for seg in parse_safe_rel_segments(relative_path) {
+        let cleaned: String = seg
             .chars()
-            .map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c })
+            .map(|c| if "<>:\"|?*".contains(c) { '_' } else { c })
             .collect();
         if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
             let safe_seg = if is_win_reserved(&cleaned) {
@@ -482,6 +537,7 @@ struct SendPeerState {
     id: String,
     name: String,
     identity: Option<EphemeralIdentity>,
+    ident_pub_b64: String,
     cipher: Option<Arc<SessionCipher>>,
     safety_code: Option<String>,
     send_seq: Arc<Mutex<u64>>,
@@ -491,10 +547,25 @@ struct SendPeerState {
     route_guard: Option<TcpV2RouteGuard>,
     tcp_cancel_tx: Option<watch::Sender<bool>>,
     tcp_auth_task: Option<tokio::task::JoinHandle<Result<Vec<(u32, tokio::net::TcpStream)>, String>>>,
+    stream_abort: Arc<AtomicBool>,
+    stream_stop_tx: watch::Sender<bool>,
     avg_speed: Arc<std::sync::Mutex<f64>>,
     pause_flag: Arc<AtomicBool>,
     paused_ms: Arc<AtomicU64>,
     pause_started: Option<Instant>,
+}
+
+async fn cleanup_send_peer(manager: &Arc<DesktopSessionManager>, peer: &mut SendPeerState) {
+    peer.pause_flag.store(false, Ordering::Release);
+    peer.stream_abort.store(true, Ordering::Release);
+    let _ = peer.stream_stop_tx.send(true);
+    manager.remove_peer_pause(&peer.id).await;
+    if let Some(ref tx) = peer.tcp_cancel_tx {
+        let _ = tx.send(true);
+    }
+    if let Some(h) = peer.tcp_auth_task.take() {
+        h.abort();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +578,7 @@ pub async fn run_desktop_send(
     files: Vec<LocalFileEntry>,
     text: Option<String>,
     multi_recipient: bool,
+    force_relay: bool,
     embedded_port: Option<u16>,
     wan_info: Option<WanPortInfo>,
     tcp_router: TcpV2Router,
@@ -521,6 +593,7 @@ pub async fn run_desktop_send(
         files,
         text,
         multi_recipient,
+        force_relay,
         embedded_port,
         wan_info,
         tcp_router,
@@ -539,10 +612,11 @@ pub(crate) async fn run_desktop_send_with_sink(
     files: Vec<LocalFileEntry>,
     text: Option<String>,
     multi_recipient: bool,
+    force_relay: bool,
     embedded_port: Option<u16>,
     wan_info: Option<WanPortInfo>,
     tcp_router: TcpV2Router,
-    iroh_ticket_rx: watch::Receiver<Option<String>>,
+    mut iroh_ticket_rx: watch::Receiver<Option<String>>,
 ) -> Result<(), String> {
     validate_ws_url(&server_url)?;
     let (mut cancel_rx, _session_guard) = manager.register_task().await;
@@ -572,30 +646,34 @@ pub(crate) async fn run_desktop_send_with_sink(
     let (stop_tx, stop_rx) = watch::channel(false);
 
     // Ephemeral TCP v2 listener sharing the embedded port's FSEND2 router
-    let eph_listener = TcpListener::bind("0.0.0.0:0").await.ok();
-    let eph_port = eph_listener
-        .as_ref()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port());
-    if let Some(listener) = eph_listener {
-        let router_c = tcp_router.clone();
-        let mut eph_stop_rx = stop_rx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = eph_stop_rx.changed() => break,
-                    res = listener.accept() => {
-                        let Ok((sock, _)) = res else { break; };
-                        let r = router_c.clone();
-                        tokio::spawn(async move {
-                            handle_embedded_fsend2_stream(sock, &r).await;
-                        });
+    let tcp_v2_endpoints = if force_relay {
+        Vec::new()
+    } else {
+        let eph_listener = TcpListener::bind("0.0.0.0:0").await.ok();
+        let eph_port = eph_listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port());
+        if let Some(listener) = eph_listener {
+            let router_c = tcp_router.clone();
+            let mut eph_stop_rx = stop_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = eph_stop_rx.changed() => break,
+                        res = listener.accept() => {
+                            let Ok((sock, _)) = res else { break; };
+                            let r = router_c.clone();
+                            tokio::spawn(async move {
+                                handle_embedded_fsend2_stream(sock, &r).await;
+                            });
+                        }
                     }
                 }
-            }
-        });
-    }
-    let tcp_v2_endpoints = build_tcp_candidates(eph_port, embedded_port, wan_info.as_ref());
+            });
+        }
+        build_tcp_candidates(eph_port, embedded_port, wan_info.as_ref())
+    };
 
     let join_msg = serde_json::json!({
         "type": "join",
@@ -615,6 +693,7 @@ pub(crate) async fn run_desktop_send_with_sink(
     let files_arc = Arc::new(files);
     let abort_flag = Arc::new(AtomicBool::new(false));
     let (local_pause_tx, mut local_pause_rx) = mpsc::unbounded_channel::<(String, bool)>();
+    let mut watch_iroh_ticket = !force_relay && iroh_ticket_rx.borrow().is_none();
 
     loop {
         tokio::select! {
@@ -622,14 +701,7 @@ pub(crate) async fn run_desktop_send_with_sink(
                 abort_flag.store(true, Ordering::Release);
                 let _ = stop_tx.send(true);
                 for peer in peers.values_mut() {
-                    peer.pause_flag.store(false, Ordering::Release);
-                    manager.remove_peer_pause(&peer.id).await;
-                    if let Some(ref tx) = peer.tcp_cancel_tx {
-                        let _ = tx.send(true);
-                    }
-                    if let Some(h) = peer.tcp_auth_task.take() {
-                        h.abort();
-                    }
+                    cleanup_send_peer(&manager, peer).await;
                     if let Some(cipher) = &peer.cipher {
                         let mut seq_guard = peer.send_seq.lock().await;
                         let seq = *seq_guard;
@@ -644,11 +716,50 @@ pub(crate) async fn run_desktop_send_with_sink(
                             0,
                             br#"{"kind":"cancel"}"#,
                         ) {
-                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc)));
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_tx.send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc))),
+                            )
+                            .await;
                         }
                     }
                 }
                 break;
+            }
+            changed = iroh_ticket_rx.changed(), if watch_iroh_ticket => {
+                match changed {
+                    Ok(()) => {
+                        let maybe_ticket = iroh_ticket_rx.borrow().clone();
+                        if let Some(ticket) = maybe_ticket {
+                            watch_iroh_ticket = false;
+                            for peer in peers.values() {
+                                if !peer.transferring {
+                                    let ke = serde_json::json!({
+                                        "type": "key-exchange",
+                                        "to": peer.id,
+                                        "publicKeyBase64": peer.ident_pub_b64,
+                                        "capabilities": {
+                                            "deviceName": device_name,
+                                            "role": "sender",
+                                            "supportsWebRTC": false,
+                                            "isDesktop": true,
+                                            "tcpV2Endpoints": tcp_v2_endpoints,
+                                            "irohTicket": ticket,
+                                        },
+                                    });
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws_tx.send(Message::Text(ke.to_string().into())),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        watch_iroh_ticket = false;
+                    }
+                }
             }
             Some((pid, paused)) = local_pause_rx.recv() => {
                 if let Some(peer) = peers.get_mut(&pid) {
@@ -675,7 +786,11 @@ pub(crate) async fn run_desktop_send_with_sink(
                             br#"{"kind":"resume"}"#.as_slice()
                         };
                         if let Ok(enc) = encrypt_frame(cipher, FRAME_CONTROL, ROLE_INITIATOR, seq, 0, 0, ctrl_msg) {
-                            let _ = ws_tx.try_send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc)));
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                ws_tx.send(Message::Binary(wrap_relay_frame(Some(&peer.id), &enc))),
+                            )
+                            .await;
                         }
                     }
                     sink.emit("freesend://send-event", serde_json::json!({
@@ -817,17 +932,23 @@ pub(crate) async fn run_desktop_send_with_sink(
                                     }
                                 }
                             }
+                        } else if msg_type == "error" || msg_type == "room-closed" {
+                            let err_msg = val
+                                .get("message")
+                                .or_else(|| val.get("reason"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Signaling room closed");
+                            sink.emit("freesend://send-event", serde_json::json!({
+                                "kind": "error",
+                                "message": err_msg
+                            }));
+                            break;
                         } else if msg_type == "peer-left" {
                             if let Some(pid) = val.get("peerId").and_then(|v| v.as_str()) {
-                                manager.remove_peer_pause(pid).await;
                                 if let Some(mut peer) = peers.remove(pid) {
-                                    peer.pause_flag.store(false, Ordering::Release);
-                                    if let Some(ref tx) = peer.tcp_cancel_tx {
-                                        let _ = tx.send(true);
-                                    }
-                                    if let Some(h) = peer.tcp_auth_task.take() {
-                                        h.abort();
-                                    }
+                                    cleanup_send_peer(&manager, &mut peer).await;
+                                } else {
+                                    manager.remove_peer_pause(pid).await;
                                 }
                                 sink.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-left",
@@ -840,7 +961,12 @@ pub(crate) async fn run_desktop_send_with_sink(
                         let Ok((_, peer_id, frame)) = unwrap_relay_frame(&bin) else { continue; };
                         let Some(peer) = peers.get_mut(&peer_id) else { continue; };
                         let Some(cipher) = peer.cipher.clone() else { continue; };
-                        let Ok(dec) = decrypt_frame(&cipher, frame, Some(&mut peer.last_seq_by_role)) else { continue; };
+                        let Ok(dec) = decrypt_frame_excluding_role(
+                            &cipher,
+                            frame,
+                            Some(&mut peer.last_seq_by_role),
+                            Some(ROLE_INITIATOR),
+                        ) else { continue; };
                         if dec.frame_type == FRAME_ACK {
                             // Keep-alive compatibility for Web/CLI ACK frames
                             continue;
@@ -893,8 +1019,8 @@ pub(crate) async fn run_desktop_send_with_sink(
                                 let task_peer_id = peer.id.clone();
                                 let task_peer_name = peer.name.clone();
                                 let task_seq = peer.send_seq.clone();
-                                let task_stop = stop_rx.clone();
-                                let task_abort = abort_flag.clone();
+                                let task_stop = peer.stream_stop_tx.subscribe();
+                                let task_abort = peer.stream_abort.clone();
                                 let task_pause = peer.pause_flag.clone();
                                 let task_paused_ms = peer.paused_ms.clone();
                                 let task_avg_speed = peer.avg_speed.clone();
@@ -1055,15 +1181,10 @@ pub(crate) async fn run_desktop_send_with_sink(
                                     }
                                 });
                             } else if kind == "cancel" || kind == "decline" {
-                                manager.remove_peer_pause(&peer_id).await;
                                 if let Some(mut removed) = peers.remove(&peer_id) {
-                                    removed.pause_flag.store(false, Ordering::Release);
-                                    if let Some(ref tx) = removed.tcp_cancel_tx {
-                                        let _ = tx.send(true);
-                                    }
-                                    if let Some(h) = removed.tcp_auth_task.take() {
-                                        h.abort();
-                                    }
+                                    cleanup_send_peer(&manager, &mut removed).await;
+                                } else {
+                                    manager.remove_peer_pause(&peer_id).await;
                                 }
                                 sink.emit("freesend://send-event", serde_json::json!({
                                     "kind": "peer-left",
@@ -1090,15 +1211,8 @@ pub(crate) async fn run_desktop_send_with_sink(
 
     abort_flag.store(true, Ordering::Release);
     let _ = stop_tx.send(true);
-    for (pid, mut peer) in peers.drain() {
-        peer.pause_flag.store(false, Ordering::Release);
-        manager.remove_peer_pause(&pid).await;
-        if let Some(ref tx) = peer.tcp_cancel_tx {
-            let _ = tx.send(true);
-        }
-        if let Some(h) = peer.tcp_auth_task.take() {
-            h.abort();
-        }
+    for (_pid, mut peer) in peers.drain() {
+        cleanup_send_peer(&manager, &mut peer).await;
     }
     let _ = tokio::time::sleep(Duration::from_millis(60)).await;
     drop(ws_tx);
@@ -1141,10 +1255,12 @@ async fn init_send_peer(
     if let Some(t) = iroh_ticket {
         caps["irohTicket"] = serde_json::Value::String(t.to_string());
     }
+    let pub_b64 = ident.public_key_b64.clone();
+    let (stream_stop_tx, _) = watch::channel(false);
     let msg = serde_json::json!({
         "type": "key-exchange",
         "to": peer_id,
-        "publicKeyBase64": ident.public_key_b64,
+        "publicKeyBase64": pub_b64,
         "capabilities": caps,
     });
     let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
@@ -1154,6 +1270,7 @@ async fn init_send_peer(
             id: peer_id.to_string(),
             name: peer_name.to_string(),
             identity: Some(ident),
+            ident_pub_b64: pub_b64,
             cipher: None,
             safety_code: None,
             send_seq: Arc::new(Mutex::new(1)),
@@ -1163,6 +1280,8 @@ async fn init_send_peer(
             route_guard: None,
             tcp_cancel_tx: None,
             tcp_auth_task: None,
+            stream_abort: Arc::new(AtomicBool::new(false)),
+            stream_stop_tx,
             avg_speed: Arc::new(std::sync::Mutex::new(0.0)),
             pause_flag,
             paused_ms: Arc::new(AtomicU64::new(0)),
@@ -1229,12 +1348,13 @@ async fn stream_files_ws_pipelined(
                         pool.give(item.buf);
                         break;
                     }
+                    let fidx = item.file_index;
                     let (_start, frame_len) = seal_frame_in_place(
                         &c,
                         FRAME_CHUNK,
                         ROLE_DATA_STREAM_BASE,
                         seq,
-                        item.file_index,
+                        fidx,
                         item.offset,
                         &mut item.buf,
                         prefix_bytes,
@@ -1247,10 +1367,11 @@ async fn stream_files_ws_pipelined(
                     let rel = item.rel_path;
                     let len = item.len as u64;
                     pool.give(item.buf);
-                    tx.send(Message::Binary(pkt))
+                    tokio::time::timeout(Duration::from_secs(30), tx.send(Message::Binary(pkt)))
                         .await
+                        .map_err(|_| "Relay timed out".to_string())?
                         .map_err(|_| "Relay closed".to_string())?;
-                    on_sent(len, &rel);
+                    on_sent(fidx, len, &rel);
                 }
                 Ok(())
             }
@@ -1492,6 +1613,14 @@ pub(crate) async fn run_desktop_receive_with_sink(
                         if msg_type == "room-full" {
                             sink.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": "Room is full" }));
                             break;
+                        } else if msg_type == "error" || msg_type == "room-closed" {
+                            let err_msg = val
+                                .get("message")
+                                .or_else(|| val.get("reason"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Room closed");
+                            sink.emit("freesend://recv-event", serde_json::json!({ "kind": "error", "message": err_msg }));
+                            break;
                         } else if msg_type == "peer-left" {
                             let left_id = val.get("peerId").and_then(|v| v.as_str()).unwrap_or("");
                             if sender_peer_id.as_deref() == Some(left_id) {
@@ -1590,7 +1719,12 @@ pub(crate) async fn run_desktop_receive_with_sink(
                     Message::Binary(bin) => {
                         let Some(ref c) = cipher else { continue; };
                         let Ok((_, _, frame)) = unwrap_relay_frame(&bin) else { continue; };
-                        let dec = decrypt_frame(c, frame, Some(&mut last_seq_by_role))?;
+                        let dec = decrypt_frame_excluding_role(
+                            c,
+                            frame,
+                            Some(&mut last_seq_by_role),
+                            Some(ROLE_RESPONDER),
+                        )?;
 
                         if dec.frame_type == FRAME_CONTROL {
                             let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&dec.plaintext) else { continue; };
@@ -1621,6 +1755,13 @@ pub(crate) async fn run_desktop_receive_with_sink(
 
                                 let chosen_dir = tokio::select! {
                                     _ = &mut cancel_rx => {
+                                        if let Ok(enc) = encrypt_frame(c, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, br#"{"kind":"cancel"}"#) {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                ws_write.send(Message::Binary(wrap_relay_frame(sender_peer_id.as_deref(), &enc))),
+                                            )
+                                            .await;
+                                        }
                                         sink.emit("freesend://recv-event", serde_json::json!({
                                             "kind": "cancelled",
                                             "message": "Transfer cancelled"
@@ -2011,6 +2152,16 @@ mod tests {
         assert!(rels.contains(&"sub_folder/nested.bin"));
         assert!(rels.contains(&"alpha.txt"));
 
+        let custom_items = collect_local_items(&[
+            DesktopSendItem {
+                full_path: file_b.to_string_lossy().to_string(),
+                relative_path: "../CustomTree/sub_folder\\nested.bin".to_string(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(custom_items.len(), 1);
+        assert_eq!(custom_items[0].relative_path, "CustomTree/sub_folder/nested.bin");
+
         let missing = read_directory_listing(Some(root.join("missing_dir").to_string_lossy().to_string()));
         assert!(missing.is_err());
 
@@ -2172,6 +2323,7 @@ mod tests {
             "Sender".to_string(),
             files,
             None,
+            false,
             false,
             None,
             None,

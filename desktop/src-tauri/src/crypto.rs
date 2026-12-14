@@ -55,15 +55,17 @@ pub fn derive_session_key(
         return Err("Join code required for key derivation".to_string());
     }
 
+    let local_clean = local_pub_b64.trim();
+    let remote_clean = remote_pub_b64.trim();
     let remote_der = B64
-        .decode(remote_pub_b64)
+        .decode(remote_clean)
         .map_err(|e| format!("Invalid remote base64 key: {e}"))?;
     let remote_pub = PublicKey::from_public_key_der(&remote_der)
         .map_err(|e| format!("Invalid remote SPKI key: {e}"))?;
 
     let shared = secret.diffie_hellman(&remote_pub);
 
-    let mut keys = [local_pub_b64.to_string(), remote_pub_b64.to_string()];
+    let mut keys = [local_clean.to_string(), remote_clean.to_string()];
     keys.sort();
     let ordered = keys.join("|");
 
@@ -212,10 +214,20 @@ pub struct InPlaceDecrypted {
     pub plain_end: usize,
 }
 
+#[allow(dead_code)]
 pub fn decrypt_frame_in_place(
     cipher: &SessionCipher,
     frame: &mut [u8],
     last_seq_by_role: Option<&mut HashMap<u32, u64>>,
+) -> Result<InPlaceDecrypted, String> {
+    decrypt_frame_in_place_excluding_role(cipher, frame, last_seq_by_role, None)
+}
+
+pub fn decrypt_frame_in_place_excluding_role(
+    cipher: &SessionCipher,
+    frame: &mut [u8],
+    last_seq_by_role: Option<&mut HashMap<u32, u64>>,
+    disallowed_role: Option<u32>,
 ) -> Result<InPlaceDecrypted, String> {
     let parsed = parse_frame_header(frame)?;
     let frame_type = parsed.frame_type;
@@ -223,6 +235,12 @@ pub fn decrypt_frame_in_place(
     let seq = parsed.seq;
     let meta_a = parsed.meta_a;
     let meta_b = parsed.meta_b;
+
+    if let Some(local_role) = disallowed_role {
+        if sender_role == local_role {
+            return Err(format!("Rejected reflected frame from local role {sender_role}"));
+        }
+    }
 
     if let Some(ref map) = last_seq_by_role {
         let prev = map.get(&sender_role).copied().unwrap_or(0);
@@ -260,13 +278,23 @@ pub fn decrypt_frame_in_place(
     })
 }
 
+#[allow(dead_code)]
 pub fn decrypt_frame(
     cipher: &SessionCipher,
     frame: &[u8],
     last_seq_by_role: Option<&mut HashMap<u32, u64>>,
 ) -> Result<DecryptedFrame, String> {
+    decrypt_frame_excluding_role(cipher, frame, last_seq_by_role, None)
+}
+
+pub fn decrypt_frame_excluding_role(
+    cipher: &SessionCipher,
+    frame: &[u8],
+    last_seq_by_role: Option<&mut HashMap<u32, u64>>,
+    disallowed_role: Option<u32>,
+) -> Result<DecryptedFrame, String> {
     let mut owned = frame.to_vec();
-    let meta = decrypt_frame_in_place(cipher, &mut owned, last_seq_by_role)?;
+    let meta = decrypt_frame_in_place_excluding_role(cipher, &mut owned, last_seq_by_role, disallowed_role)?;
     owned.copy_within(meta.plain_start..meta.plain_end, 0);
     owned.truncate(meta.plain_end - meta.plain_start);
     Ok(DecryptedFrame {
@@ -336,8 +364,10 @@ mod tests {
         assert_eq!(dec.meta_a, 2);
         assert_eq!(dec.meta_b, 4096);
 
-        // Replay must fail
+        // Replay and role-reflection checks must fail
         assert!(decrypt_frame(&sb.cipher, &frame, Some(&mut seq_map)).is_err());
+        let replay_frame = encrypt_frame(&sa.cipher, FRAME_CHUNK, ROLE_INITIATOR, 9, 0, 0, payload).unwrap();
+        assert!(decrypt_frame_excluding_role(&sb.cipher, &replay_frame, Some(&mut seq_map), Some(ROLE_INITIATOR)).is_err());
 
         // In-place round-trip with 4-byte length prefix
         let mut buf = vec![0u8; 30 + payload.len() + AEAD_TAG_SIZE];

@@ -73,7 +73,7 @@ function encryptFrameSync(rawKey, frameType, senderRole, seq, metaA, metaB, plai
   return out;
 }
 
-function decryptFrameSync(rawKey, frameBuf, lastSeqByRole) {
+function decryptFrameSync(rawKey, frameBuf, lastSeqByRole, { excludeSenderRole = null } = {}) {
   const buf = Buffer.isBuffer(frameBuf)
     ? frameBuf
     : Buffer.from(frameBuf.buffer, frameBuf.byteOffset, frameBuf.byteLength);
@@ -85,6 +85,9 @@ function decryptFrameSync(rawKey, frameBuf, lastSeqByRole) {
   }
   const frameType = buf[1];
   const senderRole = buf.readUInt32BE(2);
+  if (excludeSenderRole !== null && senderRole === excludeSenderRole) {
+    throw new Error(`Rejected reflected frame from local role ${senderRole}`);
+  }
   const seq = buf.readBigUInt64BE(6);
   const metaA = buf.readUInt32BE(14);
   const metaB = Number(buf.readBigUInt64BE(18));
@@ -366,6 +369,49 @@ async function hashFilePrefix(filePath, byteCount) {
   return hash;
 }
 
+function toWsEndpoint(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'http:') u.protocol = 'ws:';
+    else if (u.protocol === 'https:') u.protocol = 'wss:';
+    else if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
+    if (!u.pathname || u.pathname === '/') u.pathname = '/ws';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolveReceiveServerUrl(codeOrUrl, explicitServerUrl) {
+  if (typeof explicitServerUrl === 'string' && explicitServerUrl.trim()) {
+    return explicitServerUrl.trim();
+  }
+  const raw = String(codeOrUrl || '').trim();
+  if (/^(https?|wss?|freesend):\/\//i.test(raw)) {
+    try {
+      const normalized = raw.replace(/^freesend:\/\//i, 'https://');
+      const u = new URL(normalized);
+      const hashParams = u.hash && u.hash.includes('=')
+        ? new URLSearchParams(u.hash.replace(/^#/, '').split('?').pop())
+        : null;
+      const sig = u.searchParams.get('signal') || u.searchParams.get('lan') || hashParams?.get('signal') || hashParams?.get('lan');
+      if (sig) {
+        const wsFromSig = toWsEndpoint(sig);
+        if (wsFromSig) return wsFromSig;
+      }
+      if (/^https?:\/\//i.test(raw) || /^wss?:\/\//i.test(raw)) {
+        const wsFromOrigin = toWsEndpoint(u.origin);
+        if (wsFromOrigin) return wsFromOrigin;
+      }
+    } catch {
+      // fall through to default
+    }
+  }
+  return process.env.FREESEND_SERVER || 'ws://127.0.0.1:3000/ws';
+}
+
 function defaultWebOriginFromWs(wsUrl) {
   const u = new URL(wsUrl);
   const proto = u.protocol === 'wss:' ? 'https:' : 'http:';
@@ -439,6 +485,7 @@ export async function sendCommand({
       sentKeyExchange: false,
       manifestSent: false,
       transferring: false,
+      peerClosed: false,
       ackedByFile: new Map(),
       ackWaiters: [],
       remoteCapabilities: {},
@@ -448,7 +495,7 @@ export async function sendCommand({
   }
 
   async function sendEncryptedTo(peerState, frameType, plaintext, metaA = 0, metaB = 0) {
-    if (closed || !peerState.rawKey) throw new Error('Session closed');
+    if (closed || peerState.peerClosed || !peerState.rawKey) throw new Error('Session closed');
     const seq = peerState.sendSeq++;
     if (peerState.transportMode === 'tcp-direct' && peerState.tcpSocket && !peerState.tcpSocket.destroyed) {
       const pkt = encryptFrameSync(peerState.rawKey, frameType, SENDER_ROLE.INITIATOR, seq, metaA, metaB, plaintext, 4);
@@ -458,9 +505,10 @@ export async function sendCommand({
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
-      while (!closed && ws.bufferedAmount > 16 * 1024 * 1024) {
+      while (!closed && !peerState.peerClosed && ws.bufferedAmount > 16 * 1024 * 1024) {
         await new Promise((r) => setTimeout(r, 5));
       }
+      if (closed || peerState.peerClosed) throw new Error('Session closed');
       const pkt = encryptFrameSync(peerState.rawKey, frameType, SENDER_ROLE.INITIATOR, seq, metaA, metaB, plaintext, 9);
       pkt[0] = 0x01;
       peerState.peerBytes.copy(pkt, 1);
@@ -503,6 +551,7 @@ export async function sendCommand({
     peerState.transferring = true;
     const startMs = Date.now();
     let totalSent = 0;
+    let newlySent = 0;
 
     for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
       const f = files[fileIndex];
@@ -519,8 +568,8 @@ export async function sendCommand({
       let lastProg = 0;
       try {
         while (offset < f.size) {
-          if (closed) return;
-          while (!closed) {
+          if (closed || peerState.peerClosed) return;
+          while (!closed && !peerState.peerClosed) {
             const acked = peerState.ackedByFile.get(fileIndex) ?? 0;
             if (offset - acked < CLI_WINDOW_BYTES) break;
             await new Promise((resolve) => {
@@ -531,6 +580,7 @@ export async function sendCommand({
               });
             });
           }
+          if (closed || peerState.peerClosed) return;
           const toRead = Math.min(CLI_CHUNK_SIZE, f.size - offset);
           const { bytesRead } = await handle.read(chunkBuf, 0, toRead, offset);
           if (bytesRead <= 0) break;
@@ -539,12 +589,13 @@ export async function sendCommand({
           await sendEncryptedTo(peerState, FRAME_TYPE.CHUNK, slice, fileIndex, offset);
           offset += bytesRead;
           totalSent += bytesRead;
+          newlySent += bytesRead;
           if (onProgress) {
             const now = Date.now();
             if (now - lastProg >= 100 || totalSent === totalBytes) {
               lastProg = now;
               const elapsed = Math.max((now - startMs) / 1000, 0.05);
-              onProgress({ totalSent, totalBytes, file: f.relativePath, speed: totalSent / elapsed });
+              onProgress({ totalSent, totalBytes, file: f.relativePath, speed: newlySent / elapsed });
             }
           }
         }
@@ -563,8 +614,10 @@ export async function sendCommand({
   }
 
   async function handleIncomingFrame(peerState, rawBytes) {
-    if (!peerState.rawKey || closed) return;
-    const decoded = decryptFrameSync(peerState.rawKey, rawBytes, peerState.lastSeqByRole);
+    if (!peerState.rawKey || closed || peerState.peerClosed) return;
+    const decoded = decryptFrameSync(peerState.rawKey, rawBytes, peerState.lastSeqByRole, {
+      excludeSenderRole: SENDER_ROLE.INITIATOR,
+    });
     if (decoded.frameType === FRAME_TYPE.ACK) {
       peerState.ackedByFile.set(decoded.metaA, decoded.metaB);
       peerState.ackWaiters.splice(0).forEach((fn) => fn());
@@ -572,8 +625,15 @@ export async function sendCommand({
       const msg = decodeJson(decoded.plaintext);
       if (msg.kind === 'accept') {
         void streamFilesToPeer(peerState, msg.offsets || {}).catch((err) => {
-          cleanup();
-          rejectDone(err);
+          peerState.peerClosed = true;
+          try { peerState.tcpSocket?.destroy(); } catch {}
+          peers.delete(peerState.id);
+          if (!multiRecipient) {
+            cleanup();
+            rejectDone(err);
+          } else {
+            logger.warn?.(`Peer ${peerState.id.slice(0, 6)} transfer failed: ${err.message}`);
+          }
         });
       } else if (msg.kind === 'transfer-ack') {
         completedCount++;
@@ -590,6 +650,9 @@ export async function sendCommand({
           resolveDone(result);
         }
       } else if (msg.kind === 'decline' || msg.kind === 'cancel') {
+        peerState.peerClosed = true;
+        try { peerState.tcpSocket?.destroy(); } catch {}
+        peers.delete(peerState.id);
         if (!multiRecipient) {
           cleanup();
           rejectDone(new Error(`Transfer ${msg.kind}ed by recipient`));
@@ -630,10 +693,25 @@ export async function sendCommand({
           socket,
           (frame) => handleIncomingFrame(peerState, frame),
           (err) => {
-            cleanup();
-            rejectDone(err);
+            peerState.peerClosed = true;
+            try { socket.destroy(); } catch {}
+            peers.delete(remotePeerId);
+            if (!multiRecipient) {
+              cleanup();
+              rejectDone(err);
+            }
           }
         );
+        socket.once('close', () => {
+          if (!closed && !peerState.peerClosed && peerState.transportMode === 'tcp-direct' && completedCount === 0) {
+            peerState.peerClosed = true;
+            peers.delete(remotePeerId);
+            if (!multiRecipient) {
+              cleanup();
+              rejectDone(new Error('Direct TCP peer disconnected'));
+            }
+          }
+        });
         if (remainder.length > 0) socket.emit('data', remainder);
       };
       socket.on('data', onHandshake);
@@ -651,8 +729,13 @@ export async function sendCommand({
   logger.log(`Join Code : ${joinCode}`);
   logger.log(`Web Link  : ${shareUrl}`);
   if (showQr) {
-    logger.log('\nScan QR with phone / browser:');
-    logger.log(renderQrToAscii(shareUrl));
+    try {
+      const ascii = renderQrToAscii(shareUrl);
+      logger.log('\nScan QR with phone / browser:');
+      logger.log(ascii);
+    } catch (err) {
+      logger.warn?.(`QR code skipped (${err.message})`);
+    }
   }
   logger.log('\nWaiting for recipient...');
 
@@ -729,11 +812,21 @@ export async function sendCommand({
           const peerState = getOrCreatePeer(msg.from);
           const mode = msg.mode === 'tcp-direct' && peerState.tcpSocket ? 'tcp-direct' : 'relay';
           await activateAndSendManifest(peerState, mode);
+        } else if (msg.type === 'error' || msg.type === 'room-closed') {
+          cleanup();
+          rejectDone(new Error(msg.message || msg.reason || 'Room closed'));
+          return;
         } else if (msg.type === 'peer-left') {
           const peerState = peers.get(msg.peerId);
-          if (peerState && !peerState.transferring && !multiRecipient && completedCount === 0) {
-            cleanup();
-            rejectDone(new Error('Recipient disconnected before transfer finished'));
+          if (peerState) {
+            peerState.peerClosed = true;
+            peerState.ackWaiters.splice(0).forEach((fn) => fn());
+            try { peerState.tcpSocket?.destroy(); } catch {}
+            peers.delete(msg.peerId);
+            if (!multiRecipient && completedCount === 0) {
+              cleanup();
+              rejectDone(new Error('Recipient disconnected before transfer finished'));
+            }
           }
         }
       } catch (err) {
@@ -768,7 +861,7 @@ export async function sendCommand({
 export async function receiveCommand({
   codeOrUrl,
   outDir = './downloads',
-  serverUrl = process.env.FREESEND_SERVER || 'ws://127.0.0.1:3000/ws',
+  serverUrl = null,
   forceRelay = false,
   autoAccept = false,
   resume = true,
@@ -780,6 +873,7 @@ export async function receiveCommand({
   if (!normalized) throw new Error('Valid join code or URL is required');
   const joinCode = formatJoinCode(normalized);
   const roomId = await deriveRoomId(joinCode);
+  const resolvedServerUrl = resolveReceiveServerUrl(codeOrUrl, serverUrl);
 
   await fsp.mkdir(outDir, { recursive: true });
 
@@ -801,6 +895,7 @@ export async function receiveCommand({
   let manifestAccepted = false;
   let totalBytes = 0;
   let receivedTotal = 0;
+  let newlyReceived = 0;
   let startedAt = Date.now();
   const fileReceived = new Map();
   const chunksSinceAck = new Map();
@@ -860,10 +955,17 @@ export async function receiveCommand({
 
   async function handleIncomingFrame(rawBytes) {
     if (!rawKey || closed) return;
-    const decoded = decryptFrameSync(rawKey, rawBytes, lastSeqByRole);
+    const decoded = decryptFrameSync(rawKey, rawBytes, lastSeqByRole, {
+      excludeSenderRole: SENDER_ROLE.RESPONDER,
+    });
 
     if (decoded.frameType === FRAME_TYPE.CONTROL) {
       const msg = decodeJson(decoded.plaintext);
+      if (msg.kind === 'cancel') {
+        cleanup();
+        rejectDone(new Error('Transfer cancelled by sender'));
+        return;
+      }
       if (msg.kind === 'manifest') {
         manifest = msg.files || [];
         totalBytes = manifest.reduce((s, f) => s + (f.size || 0), 0);
@@ -874,6 +976,7 @@ export async function receiveCommand({
           logger.log('-------------------------------');
         }
         if (manifest.length === 0) {
+          try { await sendControl({ kind: 'transfer-ack' }); } catch {}
           cleanup();
           resolveDone({ joinCode, safetyCode, transportMode, savedPaths, receivedText, totalBytes: 0 });
           return;
@@ -1007,6 +1110,7 @@ export async function receiveCommand({
       const fileDone = (fileReceived.get(fileIndex) || 0) + decoded.plaintext.byteLength;
       fileReceived.set(fileIndex, fileDone);
       receivedTotal += decoded.plaintext.byteLength;
+      newlyReceived += decoded.plaintext.byteLength;
 
       const countSinceAck = (chunksSinceAck.get(fileIndex) || 0) + 1;
       if (countSinceAck >= CLI_ACK_INTERVAL_CHUNKS) {
@@ -1018,12 +1122,12 @@ export async function receiveCommand({
 
       if (onProgress) {
         const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.05);
-        onProgress({ receivedTotal, totalBytes, file: meta.relativePath || meta.name, speed: receivedTotal / elapsed });
+        onProgress({ receivedTotal, totalBytes, file: meta.relativePath || meta.name, speed: newlyReceived / elapsed });
       }
     }
   }
 
-  ws = new WebSocket(serverUrl);
+  ws = new WebSocket(resolvedServerUrl);
   ws.binaryType = 'arraybuffer';
 
   let sentKey = false;
@@ -1047,7 +1151,7 @@ export async function receiveCommand({
   }
 
   ws.addEventListener('open', () => {
-    logger.log(`Connecting to room ${joinCode} via ${serverUrl}...`);
+    logger.log(`Connecting to room ${joinCode} via ${resolvedServerUrl}...`);
     ws.send(
       JSON.stringify({
         type: 'join',
@@ -1067,9 +1171,9 @@ export async function receiveCommand({
           return;
         }
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'room-full') {
+        if (msg.type === 'room-full' || msg.type === 'error' || msg.type === 'room-closed') {
           cleanup();
-          rejectDone(new Error('Room is full'));
+          rejectDone(new Error(msg.message || msg.reason || (msg.type === 'room-full' ? 'Room is full' : 'Room closed')));
           return;
         }
         if (msg.type === 'joined') {
@@ -1110,6 +1214,12 @@ export async function receiveCommand({
                   cleanup();
                   rejectDone(err);
                 });
+                conn.socket.once('close', () => {
+                  if (!closed) {
+                    cleanup();
+                    rejectDone(new Error('Direct TCP connection closed before transfer completed'));
+                  }
+                });
                 if (conn.leftover.length > 0) conn.socket.emit('data', conn.leftover);
                 ws.send(JSON.stringify({ type: 'transport-switch', to: senderPeerId, mode: 'tcp-direct' }));
               } else {
@@ -1134,7 +1244,7 @@ export async function receiveCommand({
 
   ws.addEventListener('error', () => {
     cleanup();
-    rejectDone(new Error(`Failed to connect to server at ${serverUrl}`));
+    rejectDone(new Error(`Failed to connect to server at ${resolvedServerUrl}`));
   });
 
   ws.addEventListener('close', () => {

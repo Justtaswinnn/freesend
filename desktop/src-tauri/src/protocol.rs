@@ -55,36 +55,48 @@ pub fn format_join_code(code: &str) -> String {
 
 pub fn normalize_join_code(input: &str) -> String {
     let mut value = input.trim().to_string();
-    if value.contains("://") || value.contains("code=") || value.contains("join=") {
-        let candidate = if value.starts_with("http") {
+    let has_scheme = value
+        .split_once("://")
+        .map(|(sch, _)| {
+            !sch.is_empty() && sch.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        })
+        .unwrap_or(false);
+    let lower = value.to_ascii_lowercase();
+    let has_param_hint = lower.contains("code=") || lower.contains("join=");
+
+    if has_scheme || has_param_hint {
+        let candidate = if has_scheme {
             value.clone()
+        } else if value.starts_with('?') || value.starts_with('#') {
+            format!("https://freesend.local/{value}")
         } else {
-            format!("https://freesend.local/{}", value.trim_start_matches('/'))
+            format!("https://freesend.local/?{}", value.trim_start_matches('/'))
         };
-        if let Ok(parsed) = Url::parse(&candidate) {
-            let mut extracted = None;
-            if let Some(frag) = parsed.fragment() {
-                for pair in frag.split('&') {
-                    if let Some((k, v)) = pair.split_once('=') {
-                        if k == "code" || k == "join" {
-                            extracted = Some(v.to_string());
-                            break;
-                        }
-                    }
+        let Ok(parsed) = Url::parse(&candidate) else {
+            return String::new();
+        };
+        let mut extracted = None;
+        if let Some(frag) = parsed.fragment() {
+            let frag_query = frag.split_once('?').map(|(_, q)| q).unwrap_or(frag);
+            for (k, v) in url::form_urlencoded::parse(frag_query.as_bytes()) {
+                if k == "code" || k == "join" {
+                    extracted = Some(v.into_owned());
+                    break;
                 }
-            }
-            if extracted.is_none() {
-                for (k, v) in parsed.query_pairs() {
-                    if k == "code" || k == "join" {
-                        extracted = Some(v.into_owned());
-                        break;
-                    }
-                }
-            }
-            if let Some(found) = extracted {
-                value = found;
             }
         }
+        if extracted.is_none() {
+            for (k, v) in parsed.query_pairs() {
+                if k == "code" || k == "join" {
+                    extracted = Some(v.into_owned());
+                    break;
+                }
+            }
+        }
+        let Some(found) = extracted else {
+            return String::new();
+        };
+        value = found;
     }
     value
         .chars()
@@ -183,6 +195,9 @@ mod tests {
     #[test]
     fn test_room_derivation_and_framing() {
         assert_eq!(normalize_join_code("https://freesend.app/#code=k7m9-p2x4"), "K7M9P2X4");
+        assert_eq!(normalize_join_code("HTTPS://FREESEND.APP/#code=k7m9%2Dp2x4"), "K7M9P2X4");
+        assert_eq!(normalize_join_code("http://127.0.0.1:3000/"), "");
+        assert_eq!(normalize_join_code("code=abcd-1234"), "ABCD1234");
         assert_eq!(
             derive_room_id("K7M9-P2X4").unwrap(),
             derive_room_id("k7m9p2x4").unwrap()

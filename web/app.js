@@ -242,7 +242,10 @@ function getShareWebOrigin() {
         return `${proto}//${desktopInfo.lanIp}:${localPort}/`;
       }
     }
-    return `${proto}//${u.host}/`;
+    const signalParam = u.pathname && u.pathname !== '/' && u.pathname !== '/ws'
+      ? `?signal=${encodeURIComponent(settings.signalUrl)}`
+      : '';
+    return `${proto}//${u.host}/${signalParam}`;
   } catch {
     const host = desktopInfo.lanIp || '127.0.0.1';
     const port = desktopInfo.embeddedPort || 3000;
@@ -279,36 +282,43 @@ function parseP2pLinkOrCode(rawInput, fallbackUrl) {
 
   if (/^(freesend|https?):\/\//i.test(trimmed)) {
     try {
-      const normalizedForUrl = trimmed.startsWith('freesend://')
+      const isCustomScheme = /^freesend:\/\//i.test(trimmed);
+      const normalizedForUrl = isCustomScheme
         ? `https://${trimmed.slice('freesend://'.length)}`
         : trimmed;
       const u = new URL(normalizedForUrl);
-      const hashParams = new URLSearchParams(u.hash.replace(/^#/, ''));
+      const hashQuery = u.hash.includes('?') ? u.hash.slice(u.hash.indexOf('?') + 1) : u.hash.replace(/^#/, '');
+      const hashParams = new URLSearchParams(hashQuery);
       const ticketParam = u.searchParams.get('ticket') || u.searchParams.get('p2p') || hashParams.get('ticket') || hashParams.get('p2p');
       if (ticketParam && /^endpoint[a-z0-9]+$/i.test(ticketParam.trim())) {
         p2pTicket = ticketParam.trim().toLowerCase();
       }
       explicitCode = u.searchParams.get('code') || u.searchParams.get('join') || hashParams.get('code') || hashParams.get('join');
 
-      if (/^https?:\/\//i.test(trimmed) && u.host && !u.username && !u.password) {
+      const override = u.searchParams.get('signal') || hashParams.get('signal');
+      const lanParam = u.searchParams.get('lan') || hashParams.get('lan');
+      if (lanParam && /^[a-zA-Z0-9.:-]+:\d{1,5}$/.test(lanParam)) {
+        candidates.push(`ws://${lanParam}/ws`);
+      }
+      if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
+        primary = override;
+        candidates.push(override);
+      }
+      if (!isCustomScheme && u.host && !u.username && !u.password) {
         const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-        const override = u.searchParams.get('signal');
-        const lanParam = u.searchParams.get('lan');
-        if (lanParam && /^[a-zA-Z0-9.:-]+:\d{1,5}$/.test(lanParam)) {
-          candidates.push(`ws://${lanParam}/ws`);
+        const originWs = `${wsProto}//${u.host}/ws`;
+        if (!override) {
+          primary = originWs;
         }
-        if (override && /^wss?:\/\/[^\s/$.?#].[^\s]*$/i.test(override)) {
-          candidates.push(override);
+        if (!candidates.includes(originWs)) {
+          candidates.push(originWs);
         }
-        primary = `${wsProto}//${u.host}/ws`;
-        candidates.push(primary);
       }
     } catch {
       // Fallback to raw code handling
     }
   }
 
-  if (candidates.length === 0) candidates.push(primary);
   const cleanCode = normalizeJoinCode(explicitCode || trimmed);
   return { cleanCode, p2pTicket, primary, candidates };
 }
@@ -406,7 +416,7 @@ let swReady = false;
 async function initServiceWorker() {
   if ('serviceWorker' in navigator) {
     try {
-      await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
       await navigator.serviceWorker.ready;
       swReady = Boolean(navigator.serviceWorker.controller);
       navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -498,6 +508,7 @@ els.saveSettingsBtn.addEventListener('click', () => {
   };
   localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
   els.settingsDrawer.classList.add('hidden');
+  checkServerHealth();
   toast('Relay settings saved');
 });
 
@@ -1046,9 +1057,13 @@ class PeerLink {
       if (e.candidate) this.sendSignal({ type: 'ice', candidate: e.candidate });
     };
     this.pc.onconnectionstatechange = () => {
-      if (this.pc?.connectionState === 'failed' && !this.readyFired) {
+      if (this.closed) return;
+      const st = this.pc?.connectionState;
+      if (!this.readyFired && (st === 'failed' || st === 'closed')) {
         this.sendSignal({ type: 'transport-switch', mode: 'relay' });
         this.activateTransport('relay');
+      } else if (this.readyFired && this.transportMode === 'webrtc' && st === 'failed') {
+        this.destroy('P2P connection lost');
       }
     };
 
@@ -1057,11 +1072,31 @@ class PeerLink {
       dc.binaryType = 'arraybuffer';
       dc.bufferedAmountLowThreshold = 1024 * 1024;
       dc.onopen = () => {
-        if (!this.closed) this.activateTransport('webrtc');
+        if (!this.closed && this.transportMode !== 'relay') {
+          this.activateTransport('webrtc');
+        }
       };
       dc.onmessage = (event) => {
         if (this.closed) return;
         this.enqueueIncomingBinary(event.data);
+      };
+      dc.onclose = () => {
+        if (this.closed) return;
+        if (!this.readyFired) {
+          this.sendSignal({ type: 'transport-switch', mode: 'relay' });
+          this.activateTransport('relay');
+        } else if (this.transportMode === 'webrtc') {
+          this.destroy('Direct P2P channel closed');
+        }
+      };
+      dc.onerror = () => {
+        if (this.closed) return;
+        if (!this.readyFired) {
+          this.sendSignal({ type: 'transport-switch', mode: 'relay' });
+          this.activateTransport('relay');
+        } else if (this.transportMode === 'webrtc') {
+          this.destroy('Direct P2P channel error');
+        }
       };
     };
 
@@ -1071,10 +1106,12 @@ class PeerLink {
 
   activateTransport(mode) {
     if (this.readyFired && this.transportMode === mode) return;
+    if (this.transportMode === 'relay' && mode === 'webrtc') return;
     if (this.webrtcTimer) {
       clearTimeout(this.webrtcTimer);
       this.webrtcTimer = null;
     }
+    const prevMode = this.transportMode;
     if (mode === 'relay' && this.pc) {
       try { this.pc.close(); } catch { }
       this.pc = null;
@@ -1088,6 +1125,8 @@ class PeerLink {
         safetyCode: this.safetyCode,
         peerName: this.peerName,
       });
+    } else if (prevMode === 'webrtc' && mode === 'relay') {
+      this.onRelayFallback?.();
     }
   }
 
@@ -1113,7 +1152,10 @@ class PeerLink {
       if (this.closed || !this.aesKey) throw new Error('Peer link not ready');
       await this.waitForDrain();
       if (this.closed) throw new Error('Transport closed');
-      if (this.transportMode === 'webrtc' && this.dc?.readyState === 'open') {
+      if (this.transportMode === 'webrtc') {
+        if (this.dc?.readyState !== 'open') {
+          throw new Error('WebRTC DataChannel closed');
+        }
         this.dc.send(frame);
       } else if (this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(wrapRelayFrame(this.remotePeerId, frame));
@@ -1127,7 +1169,7 @@ class PeerLink {
 
   async waitForDrain() {
     if (this.transportMode === 'webrtc' && this.dc) {
-      if (this.dc.bufferedAmount <= 4 * 1024 * 1024) return;
+      if (this.dc.bufferedAmount <= 4 * 1024 * 1024 || this.dc.readyState !== 'open') return;
       await new Promise((resolve) => {
         const done = () => {
           this.dc?.removeEventListener('bufferedamountlow', done);
@@ -1135,7 +1177,7 @@ class PeerLink {
           resolve();
         };
         const poll = setInterval(() => {
-          if (!this.dc || this.closed || this.dc.bufferedAmount <= 1024 * 1024) done();
+          if (!this.dc || this.closed || this.dc.readyState !== 'open' || this.dc.bufferedAmount <= 1024 * 1024) done();
         }, 25);
         this.dc.addEventListener('bufferedamountlow', done);
       });
@@ -1174,6 +1216,7 @@ class PeerLink {
         aesKey: this.aesKey,
         frame: rawFrame,
         lastSeqByRole: this.lastSeqByRole,
+        excludeSenderRole: this.localRole,
       });
     } catch (err) {
       toast(`Security check failed: ${err.message}`);
@@ -1202,6 +1245,13 @@ class PeerLink {
 
 // ---------- SEND ROOM CONTROLLER (Supports 1-to-1 & Multi-Recipient) ----------
 let activeSendRoom = null;
+let sendSessionSeq = 0;
+
+function resetSendRoomUi() {
+  els.sendIdleState.classList.remove('hidden');
+  els.sendActiveState.classList.add('hidden');
+  els.sendRoomModeBadge.classList.add('hidden');
+}
 
 function createSpeedEstimator() {
   let winStart = performance.now();
@@ -1312,22 +1362,34 @@ els.startShareBtn.addEventListener('click', async () => {
   const forceRelay = els.forceRelayCheckbox.checked;
 
   if (isTauriDesktop) {
+    const seq = ++sendSessionSeq;
     const nativePaths = [...new Set(selectedFiles.map((x) => x.nativePath).filter(Boolean))];
+    const nativeItems = selectedFiles
+      .filter((x) => x.nativePath)
+      .map((x) => ({ fullPath: x.nativePath, relativePath: x.relativePath }));
     try {
-      try {
-        const cur = new URL(settings.signalUrl);
-        if (isLoopbackHost(cur.hostname)) {
-          desktopInfo.wanInfo = await tauriInvoke('ensure_wan_port');
-        }
-      } catch { }
+      stopSendingRoom('Restarting');
+      await tauriInvoke('stop_desktop_session').catch(() => { });
+      if (seq !== sendSessionSeq) return;
+      if (!forceRelay) {
+        try {
+          const cur = new URL(settings.signalUrl);
+          if (isLoopbackHost(cur.hostname)) {
+            desktopInfo.wanInfo = await tauriInvoke('ensure_wan_port');
+          }
+        } catch { }
+      }
+      if (seq !== sendSessionSeq) return;
 
       const joinCode = await tauriInvoke('start_desktop_send', {
         serverUrl: settings.signalUrl,
         codeLength: codeLen,
         deviceName: settings.deviceName,
         paths: nativePaths,
+        items: nativeItems,
         text: text || null,
         multiRecipient,
+        forceRelay,
       });
       const shareUrl = `${getShareWebOrigin()}#code=${joinCode}`;
       els.sendIdleState.classList.add('hidden');
@@ -1340,8 +1402,16 @@ els.startShareBtn.addEventListener('click', async () => {
       els.shareCodeDisplay.textContent = joinCode;
       els.shareLinkInput.value = shareUrl;
       els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${getShareSignalUrl()}`;
-      els.sendPeerStatus.textContent = 'Binding P2P QUIC NAT hole-punching + LAN relay...';
-      activeSendRoom = { native: true, joinCode, peers: new Map(), totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0) };
+      els.sendPeerStatus.textContent = forceRelay
+        ? 'Connecting via E2EE Unlimited Relay...'
+        : 'Binding P2P QUIC NAT hole-punching + LAN relay...';
+      activeSendRoom = {
+        native: true,
+        joinCode,
+        peers: new Map(),
+        fileCount: selectedFiles.length,
+        totalBytes: selectedFiles.reduce((s, x) => s + x.file.size, 0),
+      };
       renderSendPeers(activeSendRoom);
     } catch (err) {
       toast(`Desktop send failed: ${err}`);
@@ -1349,10 +1419,22 @@ els.startShareBtn.addEventListener('click', async () => {
     return;
   }
 
-  const joinCode = generateJoinCode(codeLen);
-  const shareUrl = `${getShareWebOrigin()}#code=${joinCode}`;
-  const roomId = await deriveRoomId(joinCode);
-  const localKeys = await createEphemeralKeyPair();
+  const seq = ++sendSessionSeq;
+  stopSendingRoom('Restarting');
+  let joinCode;
+  let shareUrl;
+  let roomId;
+  let localKeys;
+  try {
+    joinCode = generateJoinCode(codeLen);
+    shareUrl = `${getShareWebOrigin()}#code=${joinCode}`;
+    roomId = await deriveRoomId(joinCode);
+    localKeys = await createEphemeralKeyPair();
+  } catch (err) {
+    toast(err?.message || 'Encryption requires HTTPS or localhost.');
+    return;
+  }
+  if (seq !== sendSessionSeq) return;
 
   els.sendIdleState.classList.add('hidden');
   els.sendActiveState.classList.remove('hidden');
@@ -1365,7 +1447,9 @@ els.startShareBtn.addEventListener('click', async () => {
   els.shareCodeDisplay.textContent = joinCode;
   els.shareLinkInput.value = shareUrl;
   els.cliCmdHint.textContent = `freesend receive ${joinCode} --server ${settings.signalUrl}`;
-  renderQrToCanvas(els.qrCanvas, shareUrl, { scale: 5, margin: 3, darkColor: '#1c1917', lightColor: '#fcfaf5' });
+  try {
+    renderQrToCanvas(els.qrCanvas, shareUrl, { scale: 5, margin: 3, darkColor: '#1c1917', lightColor: '#fcfaf5' });
+  } catch { }
 
   const totalBytes = selectedFiles.reduce((s, x) => s + x.file.size, 0);
   const room = {
@@ -1477,38 +1561,61 @@ els.startShareBtn.addEventListener('click', async () => {
     );
   };
 
-  ws.onmessage = async (event) => {
-    if (room.closed) return;
-    if (event.data instanceof ArrayBuffer) {
-      const { peerIdHex, frame } = unwrapRelayFrame(new Uint8Array(event.data));
-      const peerState = room.peers.get(peerIdHex);
-      if (peerState) peerState.link.enqueueIncomingBinary(frame);
-      return;
-    }
-    let msg;
-    try { msg = JSON.parse(event.data); } catch { return; }
+  let wsQueue = Promise.resolve();
+  ws.onmessage = (event) => {
+    wsQueue = wsQueue.then(async () => {
+      if (room.closed) return;
+      try {
+        if (event.data instanceof ArrayBuffer) {
+          const { peerIdHex, frame } = unwrapRelayFrame(new Uint8Array(event.data));
+          const peerState = room.peers.get(peerIdHex);
+          if (peerState) peerState.link.enqueueIncomingBinary(frame);
+          return;
+        }
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
 
-    if (msg.type === 'joined' && msg.peers) {
-      for (const p of msg.peers) {
-        const entry = createPeerEntry(p.peerId, p.clientInfo);
-        entry.link.sendKeyExchange();
+        if (msg.type === 'error' || msg.type === 'room-closed' || msg.type === 'room-full') {
+          toast(msg.message || msg.reason || 'Room error');
+          stopSendingRoom(msg.message || msg.reason || 'Room closed');
+          resetSendRoomUi();
+          return;
+        }
+        if (msg.type === 'joined' && msg.peers) {
+          for (const p of msg.peers) {
+            const entry = createPeerEntry(p.peerId, p.clientInfo);
+            entry.link.sendKeyExchange();
+          }
+        } else if (msg.type === 'peer-joined') {
+          const entry = createPeerEntry(msg.peerId, msg.clientInfo);
+          entry.link.sendKeyExchange();
+        } else if (msg.type === 'peer-left') {
+          const entry = room.peers.get(msg.peerId);
+          entry?.link.destroy('Peer left');
+          room.peers.delete(msg.peerId);
+          renderSendPeers(room);
+        } else if (msg.from) {
+          const entry = createPeerEntry(msg.from, msg.capabilities);
+          await entry.link.handleSignal(msg);
+        }
+      } catch (err) {
+        toast(`Signaling error: ${err.message}`);
       }
-    } else if (msg.type === 'peer-joined') {
-      const entry = createPeerEntry(msg.peerId, msg.clientInfo);
-      entry.link.sendKeyExchange();
-    } else if (msg.type === 'peer-left') {
-      const entry = room.peers.get(msg.peerId);
-      entry?.link.destroy('Peer left');
-      room.peers.delete(msg.peerId);
-      renderSendPeers(room);
-    } else if (msg.from) {
-      const entry = createPeerEntry(msg.from, msg.capabilities);
-      await entry.link.handleSignal(msg);
+    });
+  };
+
+  ws.onerror = () => {
+    if (!room.closed) {
+      toast(`Failed connecting to relay at ${settings.signalUrl}`);
     }
   };
 
   ws.onclose = () => {
-    if (!room.closed) stopSendingRoom('Relay disconnected');
+    if (!room.closed) {
+      stopSendingRoom('Relay disconnected');
+      resetSendRoomUi();
+      toast('Relay connection closed');
+    }
   };
 });
 
@@ -1547,16 +1654,17 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
       let wasPaused = false;
       while (offset < file.size) {
         if (peerState.cancelled || room.closed || peerState.link.closed) return;
-        while (peerState.paused && !peerState.cancelled && !room.closed) {
+        while (peerState.paused && !peerState.cancelled && !room.closed && !peerState.link.closed) {
           wasPaused = true;
           await new Promise((r) => setTimeout(r, 80));
         }
+        if (peerState.cancelled || room.closed || peerState.link.closed) return;
         if (wasPaused) {
           wasPaused = false;
           speedEst.reset();
         }
 
-        while (!peerState.cancelled && !room.closed) {
+        while (!peerState.cancelled && !room.closed && !peerState.link.closed) {
           const acked = peerState.ackedByFile.get(fileIndex) ?? 0;
           if (offset - acked < maxWindow) break;
           await new Promise((resolve) => {
@@ -1567,6 +1675,7 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
             });
           });
         }
+        if (peerState.cancelled || room.closed || peerState.link.closed) return;
 
         const end = Math.min(offset + chunkSize, file.size);
         const chunkBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
@@ -1612,9 +1721,10 @@ async function streamFilesToPeer(room, peerState, offsets = {}) {
     });
   } catch (err) {
     peerState.statusText = `Error: ${err.message}`;
+    renderSendPeers(room);
+  } finally {
     peerState.transferring = false;
     setTransferPulse(false);
-    renderSendPeers(room);
   }
 }
 
@@ -1637,23 +1747,32 @@ function stopSendingRoom(reason = 'Stopped') {
 }
 
 els.stopShareBtn.addEventListener('click', () => {
+  sendSessionSeq++;
   stopSendingRoom('Stopped by sender');
-  els.sendIdleState.classList.remove('hidden');
-  els.sendActiveState.classList.add('hidden');
-  els.sendRoomModeBadge.classList.add('hidden');
+  resetSendRoomUi();
 });
 
 els.copyCodeBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(els.shareCodeDisplay.textContent);
-  toast('Join code copied');
+  try {
+    await navigator.clipboard.writeText(els.shareCodeDisplay.textContent);
+    toast('Join code copied');
+  } catch {
+    toast('Copy failed — copy the join code manually');
+  }
 });
 els.copyLinkBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(els.shareLinkInput.value);
-  toast('Share link copied');
+  try {
+    await navigator.clipboard.writeText(els.shareLinkInput.value);
+    toast('Share link copied');
+  } catch {
+    toast('Copy failed — copy the link manually');
+  }
 });
 
 // ---------- RECEIVE CONTROLLER (Direct Disk Stream + Resume + SHA-256 Verification) ----------
 let activeRecv = null;
+let lastRecvSecurity = null;
+let recvSessionSeq = 0;
 let cameraStream = null;
 let qrScanTimer = null;
 
@@ -1703,11 +1822,34 @@ async function createStreamWriter(fileMeta, { dirHandle, resumeFileHandle, resum
   if (swReady && navigator.serviceWorker.controller) {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const channel = new MessageChannel();
+    let inFlight = 0;
+    let swCancelled = false;
+    const ackWaiters = [];
+
+    channel.port1.onmessage = (ev) => {
+      if (ev.data?.type === 'ack') {
+        if (inFlight > 0) inFlight--;
+        if (inFlight < 16 && ackWaiters.length > 0) {
+          ackWaiters.shift()();
+        }
+      } else if (ev.data?.type === 'cancelled') {
+        swCancelled = true;
+        ackWaiters.splice(0).forEach((fn) => fn(new Error('Download cancelled in browser')));
+      }
+    };
+
     await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        navigator.serviceWorker.removeEventListener('message', onMsg);
+        resolve();
+      };
       const onMsg = (ev) => {
         if (ev.data?.type === 'stream-ready' && ev.data.id === id) {
-          navigator.serviceWorker.removeEventListener('message', onMsg);
-          resolve();
+          finish();
         }
       };
       navigator.serviceWorker.addEventListener('message', onMsg);
@@ -1715,7 +1857,7 @@ async function createStreamWriter(fileMeta, { dirHandle, resumeFileHandle, resum
         { type: 'register-stream', id, filename: fileMeta.name, size: fileMeta.size, mimeType: fileMeta.type || 'application/octet-stream' },
         [channel.port2]
       );
-      setTimeout(resolve, 150);
+      const timer = setTimeout(finish, 5000);
     });
 
     const a = document.createElement('a');
@@ -1728,11 +1870,27 @@ async function createStreamWriter(fileMeta, { dirHandle, resumeFileHandle, resum
 
     return {
       write: async (u8) => {
+        if (swCancelled) throw new Error('Download cancelled in browser');
+        if (inFlight >= 16) {
+          await new Promise((resolve, reject) => {
+            ackWaiters.push((err) => (err ? reject(err) : resolve()));
+          });
+        }
+        if (swCancelled) throw new Error('Download cancelled in browser');
+        inFlight++;
         const copy = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
         channel.port1.postMessage({ type: 'chunk', buffer: copy }, [copy]);
       },
-      close: async () => channel.port1.postMessage({ type: 'end' }),
-      abort: async () => channel.port1.postMessage({ type: 'abort' }),
+      close: async () => {
+        channel.port1.postMessage({ type: 'end' });
+        channel.port1.close();
+      },
+      abort: async () => {
+        swCancelled = true;
+        ackWaiters.splice(0).forEach((fn) => fn(new Error('Transfer aborted')));
+        channel.port1.postMessage({ type: 'abort' });
+        channel.port1.close();
+      },
     };
   }
 
@@ -1764,6 +1922,7 @@ async function connectReceiver(rawInput) {
     return;
   }
 
+  const reqSeq = ++recvSessionSeq;
   stopReceiving('Reconnecting...');
   const joinCode = formatJoinCode(normalized);
   els.joinCodeInput.value = parsed.p2pTicket ? `freesend://p2p?code=${joinCode}&ticket=${parsed.p2pTicket}` : joinCode;
@@ -1778,6 +1937,8 @@ async function connectReceiver(rawInput) {
   const targetSignalUrl = parsed.primary;
 
   if (isTauriDesktop) {
+    await tauriInvoke('stop_desktop_session').catch(() => { });
+    if (reqSeq !== recvSessionSeq) return;
     activeRecv = {
       native: true,
       manifest: [],
@@ -1802,8 +1963,18 @@ async function connectReceiver(rawInput) {
     return;
   }
 
-  const roomId = await deriveRoomId(joinCode);
-  const localKeys = await createEphemeralKeyPair();
+  let roomId;
+  let localKeys;
+  try {
+    roomId = await deriveRoomId(joinCode);
+    localKeys = await createEphemeralKeyPair();
+  } catch (err) {
+    toast(err?.message || 'Encryption requires HTTPS or localhost.');
+    stopReceiving('Unavailable');
+    return;
+  }
+  if (reqSeq !== recvSessionSeq) return;
+
   const ws = new WebSocket(targetSignalUrl);
   ws.binaryType = 'arraybuffer';
 
@@ -1813,6 +1984,7 @@ async function connectReceiver(rawInput) {
     senderPeerId: null,
     manifest: [],
     accepted: false,
+    completed: false,
     totalBytes: 0,
     receivedTotal: 0,
     fileReceived: new Map(),
@@ -1841,6 +2013,8 @@ async function connectReceiver(rawInput) {
       forceRelay: false,
       localKeys,
       onReady: ({ transportMode, safetyCode, peerName }) => {
+        if (activeRecv !== state) return;
+        lastRecvSecurity = { name: peerName, safetyCode };
         els.recvSecurityBox.classList.remove('hidden');
         els.recvPeerName.textContent = peerName;
         els.recvSafetyCode.textContent = safetyCode;
@@ -1848,13 +2022,23 @@ async function connectReceiver(rawInput) {
         els.recvTransportBadge.className = transportMode === 'webrtc' ? 'pill pill-success' : 'pill pill-accent';
         els.recvStatusPill.textContent = 'Waiting for manifest...';
       },
+      onRelayFallback: () => {
+        if (activeRecv !== state) return;
+        els.recvTransportBadge.textContent = 'E2EE Unlimited Relay';
+        els.recvTransportBadge.className = 'pill pill-accent';
+        if (state.accepted && state.receivedTotal === 0) {
+          void link.sendControl({ kind: 'accept', offsets: {} }).catch(() => { });
+        }
+      },
       onControl: async (msg) => {
+        if (activeRecv !== state || state.cancelled) return;
         if (msg.kind === 'manifest') {
           const rawFiles = Array.isArray(msg.files) ? msg.files : [];
           state.manifest = rawFiles.filter(
             (f) => f && typeof f.name === 'string' && Number.isFinite(f.size) && f.size >= 0
           );
           state.accepted = false;
+          state.completed = false;
           state.totalBytes = state.manifest.reduce((s, f) => s + f.size, 0);
 
           if (msg.text) {
@@ -1876,7 +2060,12 @@ async function connectReceiver(rawInput) {
               .join('');
             els.resumeFileBtn.classList.toggle('hidden', !(state.manifest.length === 1 && typeof window.showOpenFilePicker === 'function'));
           } else {
+            state.completed = true;
+            await link.sendControl({ kind: 'transfer-ack' }).catch(() => { });
             els.recvStatusPill.textContent = 'Text received';
+            els.joinBtn.disabled = false;
+            els.disconnectRecvBtn.classList.add('hidden');
+            activeRecv = null;
           }
         } else if (msg.kind === 'file-done') {
           if (!state.accepted) return;
@@ -1887,12 +2076,19 @@ async function connectReceiver(rawInput) {
             stopReceiving('Size mismatch');
             return;
           }
-          const writer = state.writers.get(msg.fileIndex);
+          let writer = state.writers.get(msg.fileIndex);
+          if (!writer && meta && meta.size === 0) {
+            writer = state.singleWriter && msg.fileIndex === 0
+              ? state.singleWriter
+              : await createStreamWriter(meta, { dirHandle: state.dirHandle });
+            if (state.singleWriter && msg.fileIndex === 0) state.singleWriter = null;
+            state.writers.set(msg.fileIndex, writer);
+          }
           if (writer) {
             await writer.close();
             state.writers.delete(msg.fileIndex);
           }
-          const hasher = state.hashers.get(msg.fileIndex);
+          const hasher = state.hashers.get(msg.fileIndex) || (meta && meta.size === 0 ? new StreamingSha256() : null);
           if (msg.sha256 && hasher) {
             const actual = hasher.digestHex();
             if (actual !== msg.sha256) {
@@ -1903,6 +2099,7 @@ async function connectReceiver(rawInput) {
           }
           await link.sendAck(msg.fileIndex, state.fileReceived.get(msg.fileIndex) || 0);
         } else if (msg.kind === 'transfer-complete') {
+          state.completed = true;
           setTransferPulse(false);
           await link.sendControl({ kind: 'transfer-ack' }).catch(() => { });
           els.recvPauseBtn.classList.add('hidden');
@@ -1911,6 +2108,8 @@ async function connectReceiver(rawInput) {
           els.recvProgressLabel.textContent = 'Saved & SHA-256 verified!';
           els.recvProgressPct.textContent = '100%';
           els.recvProgressFill.style.width = '100%';
+          els.joinBtn.disabled = false;
+          els.disconnectRecvBtn.classList.add('hidden');
           toast('Transfer complete & SHA-256 verified!');
           addHistoryEntry({
             direction: 'receive',
@@ -1918,6 +2117,7 @@ async function connectReceiver(rawInput) {
             bytes: state.totalBytes,
             transport: link.transportMode || 'relay',
           });
+          activeRecv = null;
         } else if (msg.kind === 'pause') {
           state.paused = true;
           els.recvPauseBtn.textContent = 'Resume';
@@ -1935,7 +2135,7 @@ async function connectReceiver(rawInput) {
         }
       },
       onChunk: async ({ fileIndex, offset, data }) => {
-        if (state.cancelled || !state.accepted) return;
+        if (state.cancelled || !state.accepted || activeRecv !== state) return;
         const meta = state.manifest[fileIndex];
         if (!meta) return;
         const expectedOffset = state.fileReceived.get(fileIndex) || 0;
@@ -1950,6 +2150,7 @@ async function connectReceiver(rawInput) {
           writer = state.singleWriter && fileIndex === 0
             ? state.singleWriter
             : await createStreamWriter(meta, { dirHandle: state.dirHandle });
+          if (state.singleWriter && fileIndex === 0) state.singleWriter = null;
           state.writers.set(fileIndex, writer);
         }
 
@@ -1991,7 +2192,7 @@ async function connectReceiver(rawInput) {
         }
       },
       onClose: (reason) => {
-        if (activeRecv === state) {
+        if (activeRecv === state && !state.completed) {
           els.recvStatusPill.textContent = reason;
           els.joinBtn.disabled = false;
         }
@@ -2002,6 +2203,7 @@ async function connectReceiver(rawInput) {
   };
 
   ws.onopen = () => {
+    if (activeRecv !== state) return;
     ws.send(
       JSON.stringify({
         type: 'join',
@@ -2016,34 +2218,53 @@ async function connectReceiver(rawInput) {
     );
   };
 
-  ws.onmessage = async (event) => {
-    if (state.cancelled) return;
-    if (event.data instanceof ArrayBuffer) {
-      const { frame } = unwrapRelayFrame(new Uint8Array(event.data));
-      if (state.link) state.link.enqueueIncomingBinary(frame);
-      return;
-    }
-    let msg;
-    try { msg = JSON.parse(event.data); } catch { return; }
+  let wsQueue = Promise.resolve();
+  ws.onmessage = (event) => {
+    wsQueue = wsQueue.then(async () => {
+      if (state.cancelled || activeRecv !== state) return;
+      try {
+        if (event.data instanceof ArrayBuffer) {
+          const { frame } = unwrapRelayFrame(new Uint8Array(event.data));
+          if (state.link) state.link.enqueueIncomingBinary(frame);
+          return;
+        }
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
 
-    if (msg.type === 'room-full') {
-      toast('Room is full.');
-      stopReceiving('Room full');
-    } else if (msg.type === 'joined' && msg.peers?.length > 0) {
-      const sender = msg.peers.find((p) => p.clientInfo?.role === 'sender');
-      if (sender) setupSenderLink(sender.peerId, sender.clientInfo).sendKeyExchange();
-    } else if (msg.type === 'peer-joined' && msg.clientInfo?.role === 'sender') {
-      setupSenderLink(msg.peerId, msg.clientInfo).sendKeyExchange();
-    } else if (msg.type === 'peer-left' && msg.peerId === state.senderPeerId) {
-      stopReceiving('Sender disconnected');
-    } else if (msg.from && msg.capabilities?.role !== 'receiver') {
-      await setupSenderLink(msg.from, msg.capabilities).handleSignal(msg);
-    }
+        if (msg.type === 'room-full' || msg.type === 'error' || msg.type === 'room-closed') {
+          const errMsg = msg.message || msg.reason || (msg.type === 'room-full' ? 'Room is full.' : 'Room closed.');
+          toast(errMsg);
+          stopReceiving(msg.type === 'room-full' ? 'Room full' : 'Room closed');
+        } else if (msg.type === 'joined' && msg.peers?.length > 0) {
+          const sender = msg.peers.find((p) => p.clientInfo?.role === 'sender');
+          if (sender) setupSenderLink(sender.peerId, sender.clientInfo).sendKeyExchange();
+        } else if (msg.type === 'peer-joined' && msg.clientInfo?.role === 'sender') {
+          setupSenderLink(msg.peerId, msg.clientInfo).sendKeyExchange();
+        } else if (msg.type === 'peer-left' && msg.peerId === state.senderPeerId) {
+          if (!state.completed) {
+            stopReceiving('Sender disconnected');
+          }
+        } else if (msg.from && msg.capabilities?.role !== 'receiver') {
+          await setupSenderLink(msg.from, msg.capabilities).handleSignal(msg);
+        }
+      } catch (err) {
+        toast(`Signaling error: ${err.message}`);
+      }
+    });
   };
 
   ws.onerror = () => {
-    toast(`WebSocket error connecting to ${targetSignalUrl}`);
-    stopReceiving('Connection failed');
+    if (activeRecv === state && !state.completed) {
+      toast(`WebSocket error connecting to ${targetSignalUrl}`);
+      stopReceiving('Connection failed');
+    }
+  };
+
+  ws.onclose = () => {
+    if (activeRecv === state && !state.cancelled && !state.completed) {
+      toast('Relay connection closed');
+      stopReceiving('Disconnected');
+    }
   };
 }
 
@@ -2201,8 +2422,13 @@ function stopReceiving(reason = 'Idle', { notifyNative = true, keepUi = false } 
       tauriInvoke('stop_desktop_session').catch(() => { });
     }
     activeRecv.cancelled = true;
+    if (activeRecv.singleWriter) {
+      activeRecv.singleWriter.abort?.().catch(() => { });
+      activeRecv.singleWriter = null;
+    }
     if (activeRecv.writers) {
       for (const w of activeRecv.writers.values()) w.abort?.().catch(() => { });
+      activeRecv.writers.clear();
     }
     activeRecv.link?.destroy?.(reason);
     try { activeRecv.ws?.close(); } catch { }
@@ -2222,14 +2448,19 @@ function stopReceiving(reason = 'Idle', { notifyNative = true, keepUi = false } 
 }
 
 els.trustPeerBtn.addEventListener('click', () => {
-  if (!activeRecv?.link?.safetyCode) return;
-  addTrustedPeer({ name: activeRecv.link.peerName, safetyCode: activeRecv.link.safetyCode });
-  toast(`Paired with ${activeRecv.link.peerName}`);
+  const peerInfo = activeRecv?.link?.safetyCode ? activeRecv.link : lastRecvSecurity;
+  if (!peerInfo?.safetyCode) return;
+  addTrustedPeer({ name: peerInfo.peerName || peerInfo.name || 'Sender', safetyCode: peerInfo.safetyCode });
+  toast(`Paired with ${peerInfo.peerName || peerInfo.name || 'Sender'}`);
 });
 
 els.copyRecvTextBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(els.recvTextContent.textContent);
-  toast('Copied encrypted text');
+  try {
+    await navigator.clipboard.writeText(els.recvTextContent.textContent);
+    toast('Copied encrypted text');
+  } catch {
+    toast('Copy failed — copy text manually');
+  }
 });
 
 // ---------- QR Scanning ----------
@@ -2241,6 +2472,10 @@ function stopCameraScan() {
 els.stopCameraBtn.addEventListener('click', stopCameraScan);
 
 els.scanQrBtn.addEventListener('click', async () => {
+  if (cameraStream) {
+    stopCameraScan();
+    return;
+  }
   if (!('BarcodeDetector' in window)) {
     toast('Camera QR scanning requires a browser with BarcodeDetector. Paste the code or link instead.');
     return;
@@ -2261,6 +2496,7 @@ els.scanQrBtn.addEventListener('click', async () => {
       } catch { }
     }, 300);
   } catch {
+    stopCameraScan();
     toast('Camera permission denied or unavailable.');
   }
 });
@@ -2268,7 +2504,11 @@ els.scanQrBtn.addEventListener('click', async () => {
 els.qrImageInput.addEventListener('change', async () => {
   const file = els.qrImageInput.files?.[0];
   els.qrImageInput.value = '';
-  if (!file || !('BarcodeDetector' in window)) return;
+  if (!file) return;
+  if (!('BarcodeDetector' in window)) {
+    toast('Image QR scanning requires a browser with BarcodeDetector. Paste the code or link instead.');
+    return;
+  }
   try {
     const bmp = await createImageBitmap(file);
     const codes = await new window.BarcodeDetector({ formats: ['qr_code'] }).detect(bmp);
@@ -2448,7 +2688,15 @@ async function initDesktopBridge() {
         if (!activeSendRoom || !activeSendRoom.native || !payload) return;
         if (payload.kind === 'p2p-ticket' && payload.ticket) {
           const code = activeSendRoom.joinCode || els.shareCodeDisplay.textContent;
-          els.shareLinkInput.value = `freesend://p2p?code=${code}&ticket=${payload.ticket}`;
+          const baseShare = getShareWebOrigin();
+          let shareUrl = `freesend://p2p?code=${code}&ticket=${payload.ticket}`;
+          try {
+            const bu = new URL(baseShare);
+            if (!isLoopbackHost(bu.hostname)) {
+              shareUrl = `${baseShare}#code=${code}&ticket=${payload.ticket}`;
+            }
+          } catch { }
+          els.shareLinkInput.value = shareUrl;
           els.sendPeerStatus.textContent = 'Direct P2P NAT Hole-Punching Ready (Wi-Fi + Internet) — share link above';
         } else if (payload.kind === 'p2p-status' && payload.message) {
           els.sendPeerStatus.textContent = `LAN Ready (P2P notice: ${payload.message})`;
@@ -2495,12 +2743,21 @@ async function initDesktopBridge() {
             p.statusText = `Completed & SHA-256 Verified ✓${speedNote}`;
             renderSendPeers(activeSendRoom);
           }
+          addHistoryEntry({
+            direction: 'send',
+            summary: `${activeSendRoom.fileCount || 1} file(s) → ${payload.peerName}`,
+            bytes: payload.totalBytes ?? activeSendRoom.totalBytes ?? 0,
+            transport: p?.link?.transportMode || 'P2P',
+          });
           toast(`Delivered to ${payload.peerName}!`);
         } else if (payload.kind === 'peer-left') {
           activeSendRoom.peers.delete(payload.peerId);
           renderSendPeers(activeSendRoom);
         } else if (payload.kind === 'error') {
           toast(payload.message);
+          if (activeSendRoom.peers.size === 0 && els.sendPeerStatus) {
+            els.sendPeerStatus.textContent = payload.message || 'Send error';
+          }
         }
       });
 
@@ -2508,6 +2765,7 @@ async function initDesktopBridge() {
         if (!activeRecv || !activeRecv.native || !payload) return;
         if (payload.kind === 'ready') {
           activeRecv.link = { peerName: payload.peerName, safetyCode: payload.safetyCode };
+          lastRecvSecurity = { name: payload.peerName, safetyCode: payload.safetyCode };
           els.recvSecurityBox.classList.remove('hidden');
           els.recvPeerName.textContent = payload.peerName;
           els.recvSafetyCode.textContent = payload.safetyCode;
@@ -2540,6 +2798,7 @@ async function initDesktopBridge() {
             els.recvStatusPill.textContent = 'Encrypted Text Received ✓';
             els.joinBtn.disabled = false;
             els.disconnectRecvBtn.classList.add('hidden');
+            activeRecv = null;
             toast('Encrypted text delivered & verified!');
           }
         } else if (payload.kind === 'paused') {
@@ -2601,7 +2860,15 @@ async function initDesktopBridge() {
   } catch { }
 }
 
+const hasUrlTarget = /(?:[?&#])(code|join|ticket|p2p)=/i.test(location.href);
+const startTarget = hasUrlTarget ? parseP2pLinkOrCode(location.href, settings.signalUrl) : null;
+const hasInitialTarget = Boolean(startTarget && (startTarget.cleanCode || startTarget.p2pTicket));
+
 initDesktopBridge().then(() => {
+  if (hasInitialTarget) {
+    switchTab('receive');
+    connectReceiver(location.href);
+  }
   if (isTauriDesktop) {
     setTimeout(() => checkForDesktopUpdates({ silent: true }), 1800);
   }
@@ -3570,9 +3837,3 @@ applyThemeState(currentTheme, { persist: false });
 initServiceWorker();
 checkServerHealth();
 renderPairedAndHistory();
-
-const initialCode = normalizeJoinCode(location.href);
-if (initialCode) {
-  switchTab('receive');
-  connectReceiver(initialCode);
-}

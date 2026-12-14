@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import { createFreeSendServer } from '../server/server.js';
 import { sendCommand, receiveCommand } from '../cli/client.js';
+import { deriveRoomId } from '../shared/protocol.js';
 
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -163,6 +164,7 @@ test('Multi-recipient broadcast room delivers concurrently to 2 independent rece
 
   try {
     const code = 'MLTI-7788';
+    const roomId = await deriveRoomId(code);
     const senderPromise = sendCommand({
       paths: [srcFile],
       code,
@@ -172,6 +174,9 @@ test('Multi-recipient broadcast room delivers concurrently to 2 independent rece
       showQr: false,
       logger: silentLogger,
     });
+    while (!server.rooms.get(roomId)?.senderLocked) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
 
     const [r1, r2] = await Promise.all([
       receiveCommand({ codeOrUrl: code, outDir: outDir1, serverUrl, forceRelay: true, autoAccept: true, logger: silentLogger }),
@@ -212,13 +217,18 @@ test('Server enforces 1-to-1 room limit by default and per-IP room cap', async (
     sockets.push(w1, w2, w3);
 
     const roomA = 'a'.repeat(64);
-    w1.send(JSON.stringify({ type: 'join', roomId: roomA }));
+    w1.send(JSON.stringify({ type: 'join', roomId: roomA, clientInfo: { role: 'receiver' } }));
     assert.equal((await nextMsg(w1)).type, 'joined');
 
-    w2.send(JSON.stringify({ type: 'join', roomId: roomA }));
+    // Second receiver is rejected while waiting for sender (1 slot reserved for sender)
+    w2.send(JSON.stringify({ type: 'join', roomId: roomA, clientInfo: { role: 'receiver' } }));
+    assert.equal((await nextMsg(w2)).type, 'room-full');
+
+    // Sender takes the reserved slot; next peer sees full room
+    w2.send(JSON.stringify({ type: 'join', roomId: roomA, clientInfo: { role: 'sender' } }));
     assert.equal((await nextMsg(w2)).type, 'joined');
 
-    w3.send(JSON.stringify({ type: 'join', roomId: roomA }));
+    w3.send(JSON.stringify({ type: 'join', roomId: roomA, clientInfo: { role: 'receiver' } }));
     assert.equal((await nextMsg(w3)).type, 'room-full');
   } finally {
     for (const s of sockets) s.close();

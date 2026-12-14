@@ -13,7 +13,10 @@ use iroh_tickets::Ticket;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
-use crate::crypto::{create_ephemeral_keypair, decrypt_frame, derive_session_key, encrypt_frame, SessionCipher};
+use crate::crypto::{
+    create_ephemeral_keypair, decrypt_frame_excluding_role, derive_session_key, encrypt_frame,
+    SessionCipher,
+};
 use crate::fast_pipeline::{
     accept_authenticated_tcp_v2_streams, build_tcp_candidates_with_ips, connect_tcp_v2_streams,
     extract_iroh_peer_tcp_candidates, handle_embedded_fsend2_stream, scan_resume_offsets,
@@ -503,7 +506,12 @@ async fn handle_iroh_send_connection(
                     let _ = stream_abort_tx.send(true);
                     break;
                 };
-                let Ok(dec) = decrypt_frame(&cipher, &raw_frame, Some(&mut last_seq_by_role)) else {
+                let Ok(dec) = decrypt_frame_excluding_role(
+                    &cipher,
+                    &raw_frame,
+                    Some(&mut last_seq_by_role),
+                    Some(ROLE_INITIATOR),
+                ) else {
                     continue;
                 };
 
@@ -982,8 +990,13 @@ pub(crate) async fn run_iroh_receive_with_task(
                         break;
                     }
                 };
-                let dec = decrypt_frame(&cipher, &raw, Some(&mut last_seq_by_role))
-                    .map_err(|_| "Failed verifying encrypted P2P frame (wrong Join Code?)".to_string())?;
+                let dec = decrypt_frame_excluding_role(
+                    &cipher,
+                    &raw,
+                    Some(&mut last_seq_by_role),
+                    Some(ROLE_RESPONDER),
+                )
+                .map_err(|_| "Failed verifying encrypted P2P frame (wrong Join Code?)".to_string())?;
 
                 if dec.frame_type != FRAME_CONTROL {
                     continue;
@@ -1021,6 +1034,7 @@ pub(crate) async fn run_iroh_receive_with_task(
                             let enc = encrypt_frame(&cipher, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
                             let _ = write_iroh_frame(&mut ctrl_send, &enc).await;
                             let _ = ctrl_send.finish();
+                            let _ = tokio::time::sleep(Duration::from_millis(20)).await;
                             break;
                         }
 
@@ -1053,6 +1067,7 @@ pub(crate) async fn run_iroh_receive_with_task(
                         let enc = encrypt_frame(&cipher, FRAME_CONTROL, ROLE_RESPONDER, send_seq, 0, 0, ack_msg.to_string().as_bytes())?;
                         let _ = write_iroh_frame(&mut ctrl_send, &enc).await;
                         let _ = ctrl_send.finish();
+                        let _ = tokio::time::sleep(Duration::from_millis(20)).await;
                         break;
                     }
 

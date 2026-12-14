@@ -362,9 +362,9 @@ export function renderQrToCanvas(canvas, text, { scale = 6, margin = 3, darkColo
   }
 }
 
-export function renderQrToAscii(text) {
+export function renderQrToAscii(text, { invert = false } = {}) {
   const { size, modules } = encodeQrMatrix(text);
-  const pad = 2;
+  const pad = 4;
   const total = size + pad * 2;
   const isDark = (r, c) => {
     const rr = r - pad;
@@ -376,11 +376,11 @@ export function renderQrToAscii(text) {
   for (let r = 0; r < total; r += 2) {
     let line = '';
     for (let c = 0; c < total; c++) {
-      const top = isDark(r, c);
-      const bottom = r + 1 < total ? isDark(r + 1, c) : false;
-      if (!top && !bottom) line += '█';
-      else if (!top && bottom) line += '▀';
-      else if (top && !bottom) line += '▄';
+      const top = invert ? isDark(r, c) : !isDark(r, c);
+      const bottom = r + 1 < total ? (invert ? isDark(r + 1, c) : !isDark(r + 1, c)) : !invert;
+      if (top && bottom) line += '█';
+      else if (top && !bottom) line += '▀';
+      else if (!top && bottom) line += '▄';
       else line += ' ';
     }
     lines.push(line);

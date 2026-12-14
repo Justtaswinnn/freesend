@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,6 +48,7 @@ struct ConnectedPeer {
 
 struct RoomState {
     peers: HashMap<String, Arc<Mutex<ConnectedPeer>>>,
+    sender_ids: HashSet<String>,
     max_peers: usize,
     sender_locked: bool,
     creator_ip: String,
@@ -103,7 +104,7 @@ pub fn start_embedded_server(
                 let h = discovery_hub.lock().await;
                 h.rooms
                     .get(room_id)
-                    .map(|r| r.sender_locked && !r.peers.is_empty())
+                    .map(|r| r.sender_locked && !r.sender_ids.is_empty())
                     .unwrap_or(false)
             };
             if has_room {
@@ -115,22 +116,50 @@ pub fn start_embedded_server(
 
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut h = reaper_hub.lock().await;
-            let stale: Vec<(String, String)> = h
-                .rooms
-                .iter()
-                .filter(|(_, r)| r.last_activity.elapsed() > ROOM_IDLE_TTL)
-                .map(|(id, r)| (id.clone(), r.creator_ip.clone()))
-                .collect();
-            for (room_id, creator_ip) in stale {
-                h.rooms.remove(&room_id);
-                if let Some(count) = h.room_count_by_ip.get_mut(&creator_ip) {
-                    if *count <= 1 {
-                        h.room_count_by_ip.remove(&creator_ip);
-                    } else {
-                        *count -= 1;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let mut expired_peers: Vec<(String, mpsc::Sender<Message>)> = Vec::new();
+            {
+                let mut h = reaper_hub.lock().await;
+                let stale: Vec<String> = h
+                    .rooms
+                    .iter()
+                    .filter(|(_, r)| r.last_activity.elapsed() > ROOM_IDLE_TTL)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for room_id in stale {
+                    if let Some(removed) = h.rooms.remove(&room_id) {
+                        if let Some(count) = h.room_count_by_ip.get_mut(&removed.creator_ip) {
+                            if *count <= 1 {
+                                h.room_count_by_ip.remove(&removed.creator_ip);
+                            } else {
+                                *count -= 1;
+                            }
+                        }
+                        for peer in removed.peers.into_values() {
+                            if let Ok(p) = peer.try_lock() {
+                                expired_peers.push((room_id.clone(), p.tx.clone()));
+                            }
+                        }
                     }
+                }
+            }
+            if !expired_peers.is_empty() {
+                let closed_msg = serde_json::json!({
+                    "type": "room-closed",
+                    "reason": "Room closed due to inactivity",
+                })
+                .to_string();
+                for (_room_id, tx) in expired_peers {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        tx.send(Message::Text(closed_msg.clone().into())),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        tx.send(Message::Close(None)),
+                    )
+                    .await;
                 }
             }
         }
@@ -174,7 +203,7 @@ async fn handle_connection(
     addr: SocketAddr,
 ) {
     crate::fast_pipeline::tune_tcp_stream(&stream);
-    let mut peek_buf = [0u8; 4096];
+    let mut peek_buf = vec![0u8; 16 * 1024];
     let mut peek_len;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -231,7 +260,7 @@ async fn handle_connection(
 }
 
 async fn handle_http(app: AppHandle, hub: Arc<Mutex<RelayHub>>, mut stream: TcpStream) {
-    let mut req_buf = vec![0u8; 8192];
+    let mut req_buf = vec![0u8; 16 * 1024];
     let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut req_buf)).await {
         Ok(Ok(n)) if n > 0 => n,
         _ => return,
@@ -254,10 +283,10 @@ async fn handle_http(app: AppHandle, hub: Arc<Mutex<RelayHub>>, mut stream: TcpS
         return;
     }
 
-    let path_only = raw_target.split('?').next().unwrap_or("/");
+    let raw_path = raw_target.split('?').next().unwrap_or("/");
     let head_only = method == "HEAD";
 
-    if path_only == "/health" {
+    if raw_path == "/health" {
         let rooms = hub.lock().await.rooms.len();
         let body = serde_json::json!({
             "ok": true,
@@ -278,7 +307,26 @@ async fn handle_http(app: AppHandle, hub: Arc<Mutex<RelayHub>>, mut stream: TcpS
         return;
     }
 
-    if path_only.split('/').any(|seg| seg.starts_with('.')) {
+    let Some(decoded_path) = decode_http_path(raw_path) else {
+        let _ = write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "text/plain; charset=utf-8",
+            b"Not found",
+            head_only,
+        )
+        .await;
+        return;
+    };
+
+    let rel = if decoded_path == "/" || decoded_path.is_empty() {
+        "index.html".to_string()
+    } else {
+        decoded_path.trim_start_matches('/').to_string()
+    };
+
+    if rel.split('/').any(|seg| seg.starts_with('.')) {
         let _ = write_http_response(
             &mut stream,
             404,
@@ -290,12 +338,6 @@ async fn handle_http(app: AppHandle, hub: Arc<Mutex<RelayHub>>, mut stream: TcpS
         .await;
         return;
     }
-
-    let rel = if path_only == "/" {
-        "index.html".to_string()
-    } else {
-        path_only.trim_start_matches('/').to_string()
-    };
 
     if let Some(asset) = app.asset_resolver().get(rel.clone()) {
         let content_type = if rel.ends_with(".js") || rel.ends_with(".mjs") {
@@ -322,6 +364,33 @@ async fn handle_http(app: AppHandle, hub: Arc<Mutex<RelayHub>>, mut stream: TcpS
     .await;
 }
 
+fn decode_http_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let val = u8::from_str_radix(hex_str, 16).ok()?;
+            if val == 0 || val == b'\\' {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] == b'\\' {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     code: u16,
@@ -334,6 +403,7 @@ async fn write_http_response(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
          Access-Control-Allow-Origin: *\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
@@ -386,35 +456,64 @@ async fn handle_websocket(hub: Arc<Mutex<RelayHub>>, stream: TcpStream, addr: So
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if ws_write.send(msg).await.is_err() {
+            let sent = tokio::time::timeout(Duration::from_secs(30), ws_write.send(msg)).await;
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }
     });
 
-    while let Some(Ok(msg)) = ws_read.next().await {
-        match msg {
-            Message::Text(txt) => {
-                if txt.len() > MAX_SIGNAL_JSON {
-                    let _ = tx
-                        .send(Message::Text(
-                            serde_json::json!({ "type": "error", "message": "Signaling message too large" })
-                                .to_string()
-                                .into(),
-                        ))
-                        .await;
-                    continue;
+    let mut last_pong = Instant::now();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_pong.elapsed() > Duration::from_secs(75) {
+                    break;
                 }
-                handle_text_message(&hub, &peer, &txt).await;
-            }
-            Message::Binary(data) => {
-                if data.len() > MAX_WS_PAYLOAD || data.len() <= RELAY_HEADER_SIZE {
-                    continue;
+                if tokio::time::timeout(Duration::from_secs(5), tx.send(Message::Ping(Vec::new().into())))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
-                forward_binary_relay(&hub, &peer, &data).await;
             }
-            Message::Close(_) => break,
-            _ => {}
+            maybe_msg = ws_read.next() => {
+                let Some(Ok(msg)) = maybe_msg else { break; };
+                match msg {
+                    Message::Text(txt) => {
+                        last_pong = Instant::now();
+                        if txt.len() > MAX_SIGNAL_JSON {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                tx.send(Message::Text(
+                                    serde_json::json!({ "type": "error", "message": "Signaling message too large" })
+                                        .to_string()
+                                        .into(),
+                                )),
+                            )
+                            .await;
+                            continue;
+                        }
+                        handle_text_message(&hub, &peer, &txt).await;
+                    }
+                    Message::Binary(data) => {
+                        last_pong = Instant::now();
+                        if data.len() > MAX_WS_PAYLOAD || data.len() <= RELAY_HEADER_SIZE {
+                            continue;
+                        }
+                        forward_binary_relay(&hub, &peer, &data).await;
+                    }
+                    Message::Pong(_) | Message::Ping(_) => {
+                        last_pong = Instant::now();
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -447,6 +546,7 @@ async fn leave_room(hub: &Arc<Mutex<RelayHub>>, peer: &Arc<Mutex<ConnectedPeer>>
         let mut h = hub.lock().await;
         let remove_room = if let Some(room) = h.rooms.get_mut(&room_id) {
             room.peers.remove(&peer_id);
+            room.sender_ids.remove(&peer_id);
             room.last_activity = Instant::now();
             for other in room.peers.values() {
                 targets.push(other.clone());
@@ -471,7 +571,11 @@ async fn leave_room(hub: &Arc<Mutex<RelayHub>>, peer: &Arc<Mutex<ConnectedPeer>>
     let note = serde_json::json!({ "type": "peer-left", "peerId": peer_id }).to_string();
     for t in targets {
         let tx = t.lock().await.tx.clone();
-        let _ = tx.send(Message::Text(note.clone().into())).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tx.send(Message::Text(note.clone().into())),
+        )
+        .await;
     }
 }
 
@@ -506,8 +610,6 @@ async fn handle_text_message(
             return;
         }
 
-        leave_room(hub, peer).await;
-
         let raw_ci = msg.get("clientInfo").cloned().unwrap_or_default();
         let mut ci: ClientInfo = serde_json::from_value(raw_ci).unwrap_or_default();
         ci.device_name = ci.device_name.trim().chars().take(64).collect();
@@ -525,10 +627,59 @@ async fn handle_text_message(
             .map(|v| (v as usize).clamp(2, 50))
             .unwrap_or(if multi_recipient { 25 } else { 2 });
 
-        let (peer_id, peer_ip, peer_tx) = {
+        let (peer_id, peer_ip, peer_tx, current_room) = {
             let p = peer.lock().await;
-            (p.peer_id.clone(), p.ip.clone(), p.tx.clone())
+            (p.peer_id.clone(), p.ip.clone(), p.tx.clone(), p.room_id.clone())
         };
+
+        {
+            let h = hub.lock().await;
+            if let Some(existing) = h.rooms.get(clean_room) {
+                let effective_limit = if is_sender || existing.sender_locked {
+                    existing.max_peers
+                } else {
+                    existing.max_peers.saturating_sub(1)
+                };
+                let existing_others = existing
+                    .peers
+                    .keys()
+                    .filter(|id| *id != &peer_id)
+                    .count();
+                if existing_others >= effective_limit {
+                    let max_p = existing.max_peers;
+                    drop(h);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer_tx.send(Message::Text(
+                            serde_json::json!({ "type": "room-full", "roomId": clean_room, "maxPeers": max_p })
+                                .to_string()
+                                .into(),
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+            } else {
+                let ip_rooms = *h.room_count_by_ip.get(&peer_ip).unwrap_or(&0);
+                if ip_rooms >= MAX_ROOMS_PER_IP {
+                    drop(h);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer_tx.send(Message::Text(
+                            serde_json::json!({ "type": "error", "message": "Too many active rooms" })
+                                .to_string()
+                                .into(),
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        if current_room.is_some() {
+            leave_room(hub, peer).await;
+        }
 
         let mut existing_peers_json = Vec::new();
         let mut notify_peers = Vec::new();
@@ -541,13 +692,15 @@ async fn handle_text_message(
                 let ip_rooms = *h.room_count_by_ip.get(&peer_ip).unwrap_or(&0);
                 if ip_rooms >= MAX_ROOMS_PER_IP {
                     drop(h);
-                    let _ = peer_tx
-                        .send(Message::Text(
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        peer_tx.send(Message::Text(
                             serde_json::json!({ "type": "error", "message": "Too many active rooms" })
                                 .to_string()
                                 .into(),
-                        ))
-                        .await;
+                        )),
+                    )
+                    .await;
                     return;
                 }
                 h.room_count_by_ip.insert(peer_ip.clone(), ip_rooms + 1);
@@ -555,6 +708,7 @@ async fn handle_text_message(
                     clean_room.to_string(),
                     RoomState {
                         peers: HashMap::new(),
+                        sender_ids: HashSet::new(),
                         max_peers: if is_sender && multi_recipient { requested_max } else { 2 },
                         sender_locked: is_sender,
                         creator_ip: peer_ip.clone(),
@@ -571,16 +725,23 @@ async fn handle_text_message(
             }
 
             let room = h.rooms.get_mut(clean_room).unwrap();
-            if room.peers.len() >= room.max_peers {
+            let effective_limit = if is_sender || room.sender_locked {
+                room.max_peers
+            } else {
+                room.max_peers.saturating_sub(1)
+            };
+            if room.peers.len() >= effective_limit {
                 let max_p = room.max_peers;
                 drop(h);
-                let _ = peer_tx
-                    .send(Message::Text(
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    peer_tx.send(Message::Text(
                         serde_json::json!({ "type": "room-full", "roomId": clean_room, "maxPeers": max_p })
                             .to_string()
                             .into(),
-                    ))
-                    .await;
+                    )),
+                )
+                .await;
                 return;
             }
 
@@ -594,6 +755,9 @@ async fn handle_text_message(
             }
 
             room.peers.insert(peer_id.clone(), peer.clone());
+            if is_sender {
+                room.sender_ids.insert(peer_id.clone());
+            }
             room.last_activity = Instant::now();
             room_peer_count = room.peers.len();
             room_max_peers = room.max_peers;
@@ -614,7 +778,11 @@ async fn handle_text_message(
             "isInitiator": room_peer_count == 1,
             "peers": existing_peers_json,
         });
-        let _ = peer_tx.send(Message::Text(joined_msg.to_string().into())).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            peer_tx.send(Message::Text(joined_msg.to_string().into())),
+        )
+        .await;
 
         let peer_joined_msg = serde_json::json!({
             "type": "peer-joined",
@@ -624,7 +792,11 @@ async fn handle_text_message(
         .to_string();
         for other in notify_peers {
             let tx = other.lock().await.tx.clone();
-            let _ = tx.send(Message::Text(peer_joined_msg.clone().into())).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tx.send(Message::Text(peer_joined_msg.clone().into())),
+            )
+            .await;
         }
         return;
     }
@@ -672,7 +844,11 @@ async fn handle_text_message(
 
         for t in targets {
             let tx = t.lock().await.tx.clone();
-            let _ = tx.send(Message::Text(serialized.clone().into())).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                tx.send(Message::Text(serialized.clone().into())),
+            )
+            .await;
         }
     }
 }
@@ -723,9 +899,17 @@ async fn forward_binary_relay(
     if let Some((last, rest)) = targets.split_last() {
         for t in rest {
             let tx = t.lock().await.tx.clone();
-            let _ = tx.send(Message::Binary(out_packet.clone())).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(15),
+                tx.send(Message::Binary(out_packet.clone())),
+            )
+            .await;
         }
         let tx = last.lock().await.tx.clone();
-        let _ = tx.send(Message::Binary(out_packet)).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            tx.send(Message::Binary(out_packet)),
+        )
+        .await;
     }
 }

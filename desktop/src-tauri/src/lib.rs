@@ -9,21 +9,23 @@ mod upnp;
 
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 use crate::protocol::generate_join_code;
 use crate::transfer::{
-    collect_local_files, display_path_string, list_quick_places, read_directory_listing,
-    run_desktop_receive, run_desktop_send, DesktopSessionManager, DirectoryListing, LocalFileEntry,
-    QuickPlace,
+    collect_local_files, collect_local_items, display_path_string, list_quick_places,
+    read_directory_listing, run_desktop_receive, run_desktop_send, DesktopSendItem,
+    DesktopSessionManager, DirectoryListing, LocalFileEntry, QuickPlace,
 };
 
 #[derive(Default)]
 struct EmbeddedServerState {
     port: Mutex<Option<u16>>,
     wan_info: Mutex<Option<upnp::WanPortInfo>>,
-    upnp_lease: tokio::sync::Mutex<Option<upnp::UpnpLease>>,
+    upnp_lease: tokio::sync::Mutex<Option<(upnp::UpnpLease, String, Instant)>>,
+    upnp_init_lock: tokio::sync::Mutex<()>,
     tcp_router: fast_pipeline::TcpV2Router,
 }
 
@@ -79,13 +81,8 @@ fn get_platform_info(server_state: State<'_, EmbeddedServerState>) -> PlatformIn
 
 async fn ensure_wan_port_internal(app: &AppHandle) -> upnp::WanPortInfo {
     let state = app.state::<EmbeddedServerState>();
-    {
-        let lease_guard = state.upnp_lease.lock().await;
-        if let Some(ref existing) = *lease_guard {
-            return existing.info.clone();
-        }
-    }
-    let port = (*state.port.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(3000);
+    let _init_guard = state.upnp_init_lock.lock().await;
+
     let Some(lan_ip) = detect_lan_ipv4() else {
         let info = upnp::WanPortInfo {
             status: "unavailable".to_string(),
@@ -98,10 +95,26 @@ async fn ensure_wan_port_internal(app: &AppHandle) -> upnp::WanPortInfo {
         return info;
     };
 
+    let stale_lease = {
+        let mut lease_guard = state.upnp_lease.lock().await;
+        if let Some((ref existing, ref cached_ip, opened_at)) = *lease_guard {
+            if cached_ip == &lan_ip && opened_at.elapsed() < Duration::from_secs(3000) {
+                return existing.info.clone();
+            }
+            lease_guard.take().map(|(l, _, _)| l)
+        } else {
+            None
+        }
+    };
+    if let Some(old) = stale_lease {
+        let _ = tokio::time::timeout(Duration::from_millis(800), upnp::close_wan_port(&old)).await;
+    }
+
+    let port = (*state.port.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(3000);
     match upnp::open_wan_port(port, &lan_ip).await {
         Ok(lease) => {
             let info = lease.info.clone();
-            *state.upnp_lease.lock().await = Some(lease);
+            *state.upnp_lease.lock().await = Some((lease, lan_ip, Instant::now()));
             *state.wan_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
             let _ = app.emit("freesend://wan-status", &info);
             info
@@ -139,6 +152,7 @@ async fn list_directory_entries(dir_path: Option<String>) -> Result<DirectoryLis
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_desktop_send(
     app: AppHandle,
     manager: State<'_, Arc<DesktopSessionManager>>,
@@ -147,10 +161,18 @@ async fn start_desktop_send(
     code_length: usize,
     device_name: String,
     paths: Vec<String>,
+    items: Option<Vec<DesktopSendItem>>,
     text: Option<String>,
     multi_recipient: bool,
+    force_relay: Option<bool>,
 ) -> Result<String, String> {
-    let files = collect_local_files(&paths)?;
+    let force_relay = force_relay.unwrap_or(false);
+    let files = tokio::task::spawn_blocking(move || match items {
+        Some(list) if !list.is_empty() => collect_local_items(&list),
+        _ => collect_local_files(&paths),
+    })
+    .await
+    .map_err(|e| format!("Failed preparing files: {e}"))??;
     if files.is_empty() && text.as_deref().unwrap_or("").trim().is_empty() {
         return Err("Select at least one file/folder or enter text".to_string());
     }
@@ -175,8 +197,8 @@ async fn start_desktop_send(
     let ws_wan = wan_info.clone();
 
     tokio::spawn(async move {
-        let _ = run_desktop_send(
-            ws_app,
+        if let Err(err) = run_desktop_send(
+            ws_app.clone(),
             ws_mgr,
             server_url,
             ws_code,
@@ -184,36 +206,45 @@ async fn start_desktop_send(
             files,
             text,
             multi_recipient,
+            force_relay,
             embedded_port,
             ws_wan,
             ws_router,
             ticket_rx,
         )
-        .await;
-    });
-
-    tokio::spawn(async move {
-        if let Err(err) = p2p_iroh::run_iroh_send(
-            iroh_app.clone(),
-            iroh_mgr,
-            iroh_code,
-            iroh_device,
-            iroh_files,
-            iroh_text,
-            multi_recipient,
-            embedded_port,
-            wan_info,
-            tcp_router,
-            Some(ticket_tx),
-        )
         .await
         {
-            let _ = iroh_app.emit(
+            let _ = ws_app.emit(
                 "freesend://send-event",
-                serde_json::json!({ "kind": "p2p-status", "message": err }),
+                serde_json::json!({ "kind": "error", "message": err }),
             );
         }
     });
+
+    if !force_relay {
+        tokio::spawn(async move {
+            if let Err(err) = p2p_iroh::run_iroh_send(
+                iroh_app.clone(),
+                iroh_mgr,
+                iroh_code,
+                iroh_device,
+                iroh_files,
+                iroh_text,
+                multi_recipient,
+                embedded_port,
+                wan_info,
+                tcp_router,
+                Some(ticket_tx),
+            )
+            .await
+            {
+                let _ = iroh_app.emit(
+                    "freesend://send-event",
+                    serde_json::json!({ "kind": "p2p-status", "message": err }),
+                );
+            }
+        });
+    }
 
     Ok(join_code)
 }
@@ -315,6 +346,13 @@ async fn install_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Ok(raw_delay) = std::env::var("FREESEND_RELAUNCH_DELAY_MS") {
+        if let Ok(ms) = raw_delay.trim().parse::<u64>() {
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms.min(5000)));
+            }
+        }
+    }
     updater::cleanup_old_binary();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -417,9 +455,20 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<EmbeddedServerState>();
-            let lease = state.upnp_lease.try_lock().ok().and_then(|mut g| g.take());
+            let lease = state
+                .upnp_lease
+                .try_lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .map(|(l, _, _)| l);
             if let Some(lease) = lease {
-                tauri::async_runtime::block_on(upnp::close_wan_port(&lease));
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        upnp::close_wan_port(&lease),
+                    )
+                    .await;
+                });
             }
         }
     });

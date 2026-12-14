@@ -31,6 +31,9 @@ test('join code normalization, relay envelope, and hashed room derivation', asyn
   assert.equal(normalizeJoinCode('k7m9 p2x4'), 'K7M9P2X4');
   assert.equal(normalizeJoinCode('https://freesend.app/#code=k7m9-p2x4'), 'K7M9P2X4');
   assert.equal(normalizeJoinCode('https://freesend.app/?join=ab12cd34'), 'AB12CD34');
+  assert.equal(normalizeJoinCode('HTTPS://freesend.app/?code=xy99-2345'), 'XY992345');
+  assert.equal(normalizeJoinCode('http://127.0.0.1:3000/'), '');
+  assert.equal(normalizeJoinCode('code=ab12-cd34'), 'AB12CD34');
   assert.equal(formatJoinCode('abcd2345'), 'ABCD-2345');
 
   const r1 = await deriveRoomId('K7M9-P2X4');
@@ -63,6 +66,20 @@ test('StreamingSha256 matches Node crypto SHA-256 across arbitrary chunk splits'
     off = end;
   }
   assert.equal(hasher.digestHex(), expected);
+
+  // Verify non-Uint8Array TypedArrays and DataViews hash underlying byte slice accurately
+  const rawBuf = new ArrayBuffer(12);
+  const viewBytes = new Uint8Array(rawBuf, 2, 8);
+  viewBytes.set([10, 20, 30, 40, 50, 60, 70, 80]);
+  const expectedSliceHash = crypto.createHash('sha256').update(viewBytes).digest('hex');
+
+  const dvHasher = new StreamingSha256();
+  dvHasher.update(new DataView(rawBuf, 2, 8));
+  assert.equal(dvHasher.digestHex(), expectedSliceHash);
+
+  const u16Hasher = new StreamingSha256();
+  u16Hasher.update(new Uint16Array(rawBuf, 2, 4));
+  assert.equal(u16Hasher.digestHex(), expectedSliceHash);
 });
 
 test('ECDH + PSK-bound AES-256-GCM encryption, tamper detection, and replay protection', async () => {
@@ -105,6 +122,15 @@ test('ECDH + PSK-bound AES-256-GCM encryption, tamper detection, and replay prot
   assert.equal(decrypted.metaA, 3);
   assert.equal(decrypted.metaB, 1024);
   assert.deepEqual(decodeJson(decrypted.plaintext), { hello: 'freesend', unlimited: true });
+
+  await assert.rejects(
+    decryptFrame({
+      aesKey: bobSession.aesKey,
+      frame,
+      excludeSenderRole: SENDER_ROLE.INITIATOR,
+    }),
+    /reflected/i
+  );
 
   await assert.rejects(
     decryptFrame({ aesKey: bobSession.aesKey, frame, lastSeqByRole: bobSeqMap }),
